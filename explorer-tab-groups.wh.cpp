@@ -2,12 +2,12 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 1B: read-only native XAML tab discovery
-// @version         0.1.2
+// @version         0.1.3
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -lruntimeobject
+// @compilerOptions -lole32 -lruntimeobject -loleaut32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
