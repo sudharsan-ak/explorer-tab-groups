@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 4: visual tab groups and expand/collapse
-// @version         0.4.1
+// @version         0.4.2
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -688,9 +688,35 @@ void BuildGroupActions(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
                 [id](auto const& g) { return g.id == id; }), groups.end());
         }));
     items.Append(c::MenuFlyoutSeparator());
-    c::MenuFlyoutItem heading;
-    heading.Text(L"Tabs in group");
-    heading.IsEnabled(false);
+    // A section label is not a disabled command. Give this one row its
+    // own simple template so the native Disabled visual state cannot dim it.
+    // All actual menu commands continue using the normal WinUI templates.
+    c::MenuFlyoutItem heading{nullptr};
+    try {
+        heading = x::Markup::XamlReader::Load(LR"XAML(
+<MenuFlyoutItem xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Text="Tabs in group" IsEnabled="False" IsTabStop="False" IsHitTestVisible="False">
+    <MenuFlyoutItem.Template>
+        <ControlTemplate TargetType="MenuFlyoutItem">
+            <Grid x:Name="LayoutRoot" MinHeight="32">
+                <TextBlock x:Name="TextBlock" Text="{TemplateBinding Text}"
+                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                    FontWeight="SemiBold" FontSize="14"
+                    Margin="12,0,12,0" VerticalAlignment="Center"/>
+            </Grid>
+        </ControlTemplate>
+    </MenuFlyoutItem.Template>
+</MenuFlyoutItem>
+)XAML").as<c::MenuFlyoutItem>();
+    } catch (...) {
+        // Preserve the working member list if a particular Explorer build
+        // rejects the custom label template.
+        ETG_LOG(L"ETG groups: section label style unavailable 0x%08X", unsigned(winrt::to_hresult()));
+        heading = c::MenuFlyoutItem();
+        heading.Text(L"Tabs in group");
+        heading.IsEnabled(false);
+    }
     items.Append(heading);
     bool any = false;
     for (auto const& member : group->members) {
@@ -700,10 +726,8 @@ void BuildGroupActions(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
             auto entry = ActionItem(title, record, [id, member](auto const& state) {
                 QueueSelectMember(state, id, member);
             });
-            c::FontIcon folder;
-            folder.FontFamily(x::Media::FontFamily(L"Segoe MDL2 Assets"));
-            folder.Glyph(L"\uE8B7");
-            folder.FontSize(16);
+            c::SymbolIcon folder;
+            folder.Symbol(c::Symbol::Folder);
             entry.Icon(folder);
             items.Append(entry);
             any = true;
