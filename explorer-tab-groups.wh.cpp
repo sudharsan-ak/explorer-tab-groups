@@ -2,12 +2,12 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 3: create and manage named tab groups
-// @version         0.3.2
+// @version         0.3.3
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -lruntimeobject -loleaut32
+// @compilerOptions -lole32 -lruntimeobject -loleaut32 -lgdi32 -ladvapi32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -17,7 +17,7 @@
 Experimental in-memory tab grouping. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
 Adds a native Groups dropdown to the existing Explorer tab strip.
-Create named, colored groups and assign the active tab from the Groups menu.
+Create named, colored groups from Groups or the native tab context menu.
 Group membership is window-local and is not persisted or rendered inline yet.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
@@ -119,6 +119,12 @@ struct Group {
     std::vector<winrt::weak_ref<Inspectable>> members;
 };
 
+struct ContextMenuRecord {
+    winrt::weak_ref<c::MenuFlyout> menu;
+    winrt::event_token opening{};
+    std::vector<winrt::weak_ref<c::MenuFlyoutItemBase>> inserted;
+};
+
 struct HeaderRecord {
     winrt::weak_ref<c::TabView> tab;
     winrt::weak_ref<c::DropDownButton> button;
@@ -128,6 +134,7 @@ struct HeaderRecord {
     std::atomic<HWND> dialog{nullptr};
     winrt::event_token openingToken{};
     bool openingRegistered = false;
+    std::vector<std::shared_ptr<ContextMenuRecord>> contextMenus;
 };
 
 std::mutex g_headersLock;
@@ -231,6 +238,7 @@ std::wstring MemberName(c::TabView const& tab, Inspectable const& item) {
 c::FontIcon ColorIcon(unsigned color) {
     auto const& rgb = kColors[color % ARRAYSIZE(kColors)];
     c::FontIcon icon;
+    icon.FontFamily(x::Media::FontFamily(L"Segoe UI Symbol"));
     icon.Glyph(L"\u25CF");
     icon.FontSize(14);
     icon.Foreground(x::Media::SolidColorBrush(winrt::Windows::UI::Color{255, rgb.r, rgb.g, rgb.b}));
@@ -240,13 +248,24 @@ c::FontIcon ColorIcon(unsigned color) {
 // Explorer's WinUI root covers only the header. Use an independent native
 // modal dialog owned by the actual Explorer window, not that small XAML island.
 constexpr WORD kNameEdit = 101;
-constexpr WORD kColorCombo = 102;
+constexpr WORD kColorFirst = 110;
+constexpr WORD kDialogTitle = 120;
+constexpr WORD kColorLabel = 121;
 constexpr UINT kCancelDialog = WM_APP + 0x3A;
 
 struct GroupDialogState {
     HeaderRecord* record;
     std::wstring name;
     unsigned color;
+    bool dark = false;
+    HBRUSH background = nullptr;
+    HBRUSH editBackground = nullptr;
+    HFONT titleFont = nullptr;
+    ~GroupDialogState() {
+        if (background) DeleteObject(background);
+        if (editBackground) DeleteObject(editBackground);
+        if (titleFont) DeleteObject(titleFont);
+    }
 };
 
 void WriteDword(std::vector<WORD>& data, DWORD value) {
@@ -271,30 +290,110 @@ void WriteControl(std::vector<WORD>& data, DWORD style, DWORD extended,
 }
 std::vector<WORD> GroupDialogTemplate(bool editing) {
     std::vector<WORD> data;
-    WriteDword(data, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT);
+    WriteDword(data, WS_POPUP | WS_CLIPCHILDREN | DS_CENTER | DS_SETFONT);
     WriteDword(data, 0);
-    // Six controls; sizes are in dialog units and scale with the font/DPI.
-    for (WORD value : {WORD(6), WORD(0), WORD(0), WORD(212), WORD(109)})
+    for (WORD value : {WORD(14), WORD(0), WORD(0), WORD(232), WORD(126)})
         data.push_back(value);
-    data.push_back(0); // no menu
-    data.push_back(0); // default dialog class
+    data.push_back(0);
+    data.push_back(0);
     WriteText(data, editing ? L"Edit group" : L"Create group");
-    data.push_back(9);
+    data.push_back(10);
     WriteText(data, L"Segoe UI");
 
     constexpr DWORD child = WS_CHILD | WS_VISIBLE;
     constexpr DWORD input = child | WS_TABSTOP;
-    WriteControl(data, child, 0, 12, 11, 188, 10, WORD(-1), 0x82, L"Group name");
-    WriteControl(data, input | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
-                 12, 24, 188, 15, kNameEdit, 0x81, L"");
-    WriteControl(data, child, 0, 12, 46, 188, 10, WORD(-1), 0x82, L"Color");
-    WriteControl(data, input | WS_VSCROLL | CBS_DROPDOWNLIST,
-                 0, 12, 59, 188, 86, kColorCombo, 0x85, L"");
-    WriteControl(data, input | BS_DEFPUSHBUTTON, 0,
-                 102, 85, 46, 15, IDOK, 0x80, editing ? L"Save" : L"Create");
-    WriteControl(data, input | BS_PUSHBUTTON, 0,
-                 154, 85, 46, 15, IDCANCEL, 0x80, L"Cancel");
+    WriteControl(data, child, 0, 14, 10, 204, 16, kDialogTitle, 0x82,
+                 editing ? L"Edit group" : L"Create group");
+    WriteControl(data, child, 0, 14, 33, 204, 10, WORD(-1), 0x82, L"Group name");
+    WriteControl(data, input | ES_AUTOHSCROLL | WS_BORDER, 0,
+                 14, 46, 204, 16, kNameEdit, 0x81, L"");
+    WriteControl(data, child, 0, 14, 70, 204, 10, kColorLabel, 0x82, L"Color");
+    for (WORD i = 0; i < ARRAYSIZE(kColors); ++i)
+        WriteControl(data, input | BS_OWNERDRAW, 0,
+                     WORD(14 + 25 * i), 82, 21, 19, WORD(kColorFirst + i), 0x80, kColors[i].name);
+    WriteControl(data, input | BS_OWNERDRAW, 0,
+                 112, 106, 51, 16, IDOK, 0x80, editing ? L"Save" : L"Create");
+    WriteControl(data, input | BS_OWNERDRAW, 0,
+                 168, 106, 50, 16, IDCANCEL, 0x80, L"Cancel");
     return data;
+}
+
+// Use the same system preference and neutral palette as the history picker.
+bool IsDarkAppTheme() {
+    DWORD light = 1, size = sizeof(light);
+    RegGetValueW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+    return light == 0;
+}
+COLORREF DialogBackground(GroupDialogState const& s) { return s.dark ? RGB(32,32,34) : RGB(255,255,255); }
+COLORREF DialogText(GroupDialogState const& s) { return s.dark ? RGB(242,242,244) : RGB(30,30,31); }
+COLORREF DialogEdit(GroupDialogState const& s) { return s.dark ? RGB(42,42,45) : RGB(247,248,250); }
+COLORREF DialogBorder(GroupDialogState const& s) { return s.dark ? RGB(74,74,77) : RGB(218,220,224); }
+
+void UpdateColorLabel(HWND hwnd, GroupDialogState const& state) {
+    auto text = std::wstring(L"Color: ") + kColors[state.color % ARRAYSIZE(kColors)].name;
+    SetDlgItemTextW(hwnd, kColorLabel, text.c_str());
+}
+
+void DrawGroupControl(GroupDialogState const& s, DRAWITEMSTRUCT const& d) {
+    auto dc = d.hDC;
+    int saved = SaveDC(dc);
+    RECT r = d.rcItem;
+    FillRect(dc, &r, s.background);
+    SetBkMode(dc, TRANSPARENT);
+    const bool swatch = d.CtlID >= kColorFirst && d.CtlID < kColorFirst + ARRAYSIZE(kColors);
+    const bool disabled = (d.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (d.itemState & ODS_SELECTED) != 0;
+    if (swatch) {
+        unsigned index = d.CtlID - kColorFirst;
+        auto const& color = kColors[index];
+        int diameter = (std::min)(r.right-r.left, r.bottom-r.top) - 8;
+        int cx = (r.left+r.right)/2, cy = (r.top+r.bottom)/2;
+        if (index == s.color) {
+            HBRUSH ring = CreateSolidBrush(DialogText(s));
+            auto oldBrush = SelectObject(dc, ring);
+            auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, cx-diameter/2-4, cy-diameter/2-4, cx+diameter/2+4, cy+diameter/2+4);
+            SelectObject(dc, s.background);
+            Ellipse(dc, cx-diameter/2-2, cy-diameter/2-2, cx+diameter/2+2, cy+diameter/2+2);
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+            DeleteObject(ring);
+        }
+        HBRUSH fill = CreateSolidBrush(RGB(color.r,color.g,color.b));
+        auto oldBrush = SelectObject(dc, fill);
+        auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, cx-diameter/2, cy-diameter/2, cx+diameter/2, cy+diameter/2);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(fill);
+    } else {
+        const bool primary = d.CtlID == IDOK;
+        COLORREF fillColor = disabled ? (s.dark ? RGB(57,57,57) : RGB(225,225,225)) :
+            primary ? (pressed ? RGB(33,86,160) : RGB(45,105,190)) :
+            (s.dark ? RGB(57,57,57) : RGB(240,240,240));
+        HBRUSH fill = CreateSolidBrush(fillColor);
+        HPEN border = CreatePen(PS_SOLID, 1, fillColor);
+        auto oldBrush = SelectObject(dc, fill);
+        auto oldPen = SelectObject(dc, border);
+        RoundRect(dc, r.left, r.top, r.right, r.bottom, 8, 8);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(fill);
+        DeleteObject(border);
+        SetTextColor(dc, primary && !disabled ? RGB(255,255,255) : DialogText(s));
+        wchar_t label[32]{};
+        GetWindowTextW(d.hwndItem, label, ARRAYSIZE(label));
+        auto font = reinterpret_cast<HFONT>(SendMessageW(d.hwndItem, WM_GETFONT, 0, 0));
+        if (font) SelectObject(dc, font);
+        DrawTextW(dc, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (d.itemState & ODS_FOCUS) {
+        InflateRect(&r, -2, -2);
+        DrawFocusRect(dc, &r);
+    }
+    if (saved) RestoreDC(dc, saved);
 }
 
 INT_PTR CALLBACK GroupDialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) noexcept {
@@ -305,11 +404,28 @@ INT_PTR CALLBACK GroupDialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             if (!state || !GroupsActive()) { EndDialog(hwnd, IDCANCEL); return TRUE; }
             SetWindowLongPtrW(hwnd, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
             state->record->dialog.store(hwnd);
+            state->background = CreateSolidBrush(DialogBackground(*state));
+            state->editBackground = CreateSolidBrush(DialogEdit(*state));
+            auto font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
+            LOGFONTW lf{};
+            if (font && GetObjectW(font, sizeof(lf), &lf)) {
+                lf.lfWeight = FW_SEMIBOLD;
+                lf.lfHeight = lf.lfHeight * 13 / 10;
+                state->titleFont = CreateFontIndirectW(&lf);
+                if (state->titleFont)
+                    SendDlgItemMessageW(hwnd, kDialogTitle, WM_SETFONT, reinterpret_cast<WPARAM>(state->titleFont), TRUE);
+            }
+            RECT bounds{};
+            GetWindowRect(hwnd, &bounds);
+            RECT unit{0,0,8,8};
+            MapDialogRect(hwnd, &unit);
+            HRGN region = CreateRoundRectRgn(0, 0, bounds.right-bounds.left+1,
+                                           bounds.bottom-bounds.top+1, unit.right, unit.right);
+            if (region && !SetWindowRgn(hwnd, region, TRUE)) DeleteObject(region);
             SetDlgItemTextW(hwnd, kNameEdit, state->name.c_str());
             SendDlgItemMessageW(hwnd, kNameEdit, EM_SETLIMITTEXT, 48, 0);
-            for (auto const& rgb : kColors)
-                SendDlgItemMessageW(hwnd, kColorCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(rgb.name));
-            SendDlgItemMessageW(hwnd, kColorCombo, CB_SETCURSEL, state->color, 0);
+            SendDlgItemMessageW(hwnd, kNameEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(6,6));
+            UpdateColorLabel(hwnd, *state);
             SetFocus(GetDlgItem(hwnd, kNameEdit));
             SendDlgItemMessageW(hwnd, kNameEdit, EM_SETSEL, 0, -1);
             return FALSE;
@@ -322,26 +438,61 @@ INT_PTR CALLBACK GroupDialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             EndDialog(hwnd, IDCANCEL);
             return TRUE;
         }
-        if (message != WM_COMMAND || !state) return FALSE;
-        if (LOWORD(wParam) == kNameEdit && HIWORD(wParam) == EN_CHANGE) {
+        if (!state) return FALSE;
+        if (message == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT r{}, unit{0,0,8,8};
+            GetClientRect(hwnd, &r);
+            MapDialogRect(hwnd, &unit);
+            FillRect(dc, &r, state->background);
+            HPEN pen = CreatePen(PS_SOLID, 1, DialogBorder(*state));
+            if (pen) {
+                auto oldPen = SelectObject(dc, pen);
+                auto oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                RoundRect(dc, r.left, r.top, r.right, r.bottom, unit.right, unit.right);
+                SelectObject(dc, oldBrush);
+                SelectObject(dc, oldPen);
+                DeleteObject(pen);
+            }
+            EndPaint(hwnd, &ps);
+            return TRUE;
+        }
+        if (message == WM_CTLCOLORDLG) return reinterpret_cast<INT_PTR>(state->background);
+        if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLOREDIT) {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, DialogText(*state));
+            const bool edit = message == WM_CTLCOLOREDIT;
+            SetBkColor(dc, edit ? DialogEdit(*state) : DialogBackground(*state));
+            return reinterpret_cast<INT_PTR>(edit ? state->editBackground : state->background);
+        }
+        if (message == WM_DRAWITEM) {
+            auto d = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+            if (d && d->CtlType == ODT_BUTTON) { DrawGroupControl(*state, *d); return TRUE; }
+        }
+        if (message != WM_COMMAND) return FALSE;
+        const auto id = LOWORD(wParam);
+        if (id >= kColorFirst && id < kColorFirst + ARRAYSIZE(kColors) && HIWORD(wParam) == BN_CLICKED) {
+            state->color = id-kColorFirst;
+            UpdateColorLabel(hwnd, *state);
+            for (unsigned i = 0; i < ARRAYSIZE(kColors); ++i)
+                InvalidateRect(GetDlgItem(hwnd, kColorFirst+i), nullptr, TRUE);
+            return TRUE;
+        }
+        if (id == kNameEdit && HIWORD(wParam) == EN_CHANGE) {
             wchar_t name[49]{};
             GetDlgItemTextW(hwnd, kNameEdit, name, ARRAYSIZE(name));
             EnableWindow(GetDlgItem(hwnd, IDOK), !TrimName(name).empty());
             return TRUE;
         }
-        if (LOWORD(wParam) == IDCANCEL) {
-            EndDialog(hwnd, IDCANCEL);
-            return TRUE;
-        }
-        if (LOWORD(wParam) == IDOK) {
+        if (id == IDCANCEL) { EndDialog(hwnd, IDCANCEL); return TRUE; }
+        if (id == IDOK) {
             if (!GroupsActive()) { EndDialog(hwnd, IDCANCEL); return TRUE; }
             wchar_t name[49]{};
             GetDlgItemTextW(hwnd, kNameEdit, name, ARRAYSIZE(name));
             auto title = TrimName(name);
-            auto color = SendDlgItemMessageW(hwnd, kColorCombo, CB_GETCURSEL, 0, 0);
-            if (title.empty() || color < 0 || color >= ARRAYSIZE(kColors)) return TRUE;
+            if (title.empty()) return TRUE;
             state->name = std::move(title);
-            state->color = static_cast<unsigned>(color);
             EndDialog(hwnd, IDOK);
             return TRUE;
         }
@@ -365,22 +516,19 @@ HWND ExplorerOwner(HWND hwnd) {
     return root;
 }
 
-void EditGroup(std::shared_ptr<HeaderRecord> record, uint64_t id, HWND owner) {
+void EditGroup(std::shared_ptr<HeaderRecord> record, uint64_t id, HWND owner,
+               winrt::weak_ref<Inspectable> selectedWeak) {
     try {
         if (!GroupsActive() || record->dialog.load() || !ExplorerOwner(owner)) return;
         auto tab = record->tab.get();
         if (!tab || !tab.XamlRoot()) return;
         auto existing = id ? FindGroup(*record, id) : nullptr;
         if (id && !existing) return;
-        auto selected = tab.SelectedItem();
-        if (!id && !selected) return;
-        winrt::weak_ref<Inspectable> selectedWeak;
-        if (!id) selectedWeak = winrt::make_weak(selected);
-        selected = nullptr;
+        if (!id && !ItemPresent(tab, selectedWeak.get())) return;
 
         GroupDialogState state{record.get(),
             existing ? existing->name : L"Group " + std::to_wstring(record->nextGroupId),
-            existing ? existing->color : 0u};
+            existing ? existing->color : 0u, IsDarkAppTheme()};
         auto data = GroupDialogTemplate(id != 0);
         INT_PTR result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr),
             reinterpret_cast<const DLGTEMPLATE*>(data.data()), owner,
@@ -415,15 +563,24 @@ void EditGroup(std::shared_ptr<HeaderRecord> record, uint64_t id, HWND owner) {
     }
 }
 
-void QueueEdit(std::shared_ptr<HeaderRecord> const& record, uint64_t id) {
+void QueueEdit(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
+               Inspectable const& exactItem = nullptr) {
+    winrt::weak_ref<Inspectable> target;
+    if (!id) {
+        auto tab = record->tab.get();
+        if (!tab) return;
+        auto item = exactItem ? exactItem : tab.SelectedItem();
+        if (!ItemPresent(tab, item)) return;
+        target = winrt::make_weak(item);
+    }
     HWND owner = ExplorerOwner(GetActiveWindow());
     if (!owner) owner = ExplorerOwner(GetForegroundWindow());
     if (!owner) {
         ETG_LOG(L"ETG groups: no Explorer owner for native dialog");
         return;
     }
-    record->queue.TryEnqueue([record, id, owner]() {
-        if (GroupsActive()) EditGroup(record, id, owner);
+    record->queue.TryEnqueue([record, id, owner, target]() {
+        if (GroupsActive()) EditGroup(record, id, owner, target);
     });
 }
 
@@ -517,6 +674,176 @@ void ConnectGroupsMenu(std::shared_ptr<HeaderRecord> const& record, c::DropDownB
     BuildGroupsMenu(record, menu);
 }
 
+// Enumerate the actual native data items, then match the clicked visual
+// container back to its identity. Never substitute SelectedItem here.
+template<class Visit>
+void VisitNativeItems(c::TabView const& tab, Visit visit) {
+    auto source = tab.TabItemsSource();
+    if (source) {
+        auto items = source.try_as<winrt::Windows::Foundation::Collections::IIterable<Inspectable>>();
+        if (items) for (auto const& item : items) visit(item);
+    } else {
+        for (auto const& item : tab.TabItems()) visit(item);
+    }
+}
+
+Inspectable ContextTarget(c::TabView const& tab, c::MenuFlyout const& menu) {
+    auto target = menu.Target();
+    if (!target) return nullptr;
+    auto node = target.as<x::DependencyObject>();
+    c::TabViewItem clicked{nullptr};
+    for (unsigned depth = 0; node && depth < 32; ++depth) {
+        clicked = node.try_as<c::TabViewItem>();
+        if (clicked) break;
+        node = x::Media::VisualTreeHelper::GetParent(node);
+    }
+    if (!clicked || clicked.ContextFlyout() != menu.as<c::Primitives::FlyoutBase>()) return nullptr;
+    Inspectable found{nullptr};
+    VisitNativeItems(tab, [&](Inspectable const& item) {
+        if (!found && tab.ContainerFromItem(item).try_as<c::TabViewItem>() == clicked) found = item;
+    });
+    return found;
+}
+
+void ClearContextItems(ContextMenuRecord& hook, c::MenuFlyout const& menu) {
+    auto items = menu.Items();
+    for (auto const& weak : hook.inserted) {
+        if (auto item = weak.get()) {
+            uint32_t index = 0;
+            if (items.IndexOf(item, index)) items.RemoveAt(index);
+        }
+    }
+    hook.inserted.clear();
+}
+
+void BuildTabContext(std::shared_ptr<HeaderRecord> const& record,
+                     ContextMenuRecord& hook, c::MenuFlyout const& menu) {
+    ClearContextItems(hook, menu);
+    auto tab = record->tab.get();
+    if (!GroupsActive() || !tab) return;
+    auto clicked = ContextTarget(tab, menu);
+    if (!clicked) {
+        ETG_LOG(L"ETG context: exact target unavailable; skipped");
+        return;
+    }
+    PruneGroups(*record, tab);
+    auto target = winrt::make_weak(clicked);
+    uint64_t currentGroup = 0;
+    for (auto const& group : record->groups)
+        if (HasMember(group, clicked)) { currentGroup = group.id; break; }
+
+    auto append = [&](c::MenuFlyoutItemBase const& item) {
+        hook.inserted.push_back(winrt::make_weak(item));
+        menu.Items().Append(item);
+    };
+    c::MenuFlyoutSubItem submenu;
+    submenu.Text(currentGroup ? L"Move tab to group" : L"Add tab to group");
+    auto children = submenu.Items();
+    children.Append(ActionItem(L"New group", record, [target](auto const& state) {
+        if (auto item = target.get()) QueueEdit(state, 0, item);
+    }));
+    if (!record->groups.empty()) children.Append(c::MenuFlyoutSeparator());
+    for (auto const& group : record->groups) {
+        const auto id = group.id;
+        auto entry = ActionItem(group.name, record, [id, target](auto const& state) {
+            auto t = state->tab.get();
+            auto item = target.get();
+            if (t && ItemPresent(t, item)) Assign(*state, id, item);
+        }, id != currentGroup);
+        entry.Icon(ColorIcon(group.color));
+        children.Append(entry);
+    }
+    append(c::MenuFlyoutSeparator());
+    append(submenu);
+    if (currentGroup) {
+        append(ActionItem(L"Remove tab from group", record,
+            [target, currentGroup](auto const& state) {
+                auto tab = state->tab.get();
+                auto item = target.get();
+                auto group = FindGroup(*state, currentGroup);
+                if (tab && ItemPresent(tab, item) && group && HasMember(*group, item))
+                    Unassign(*state, item);
+            }));
+    }
+    ETG_LOG(L"ETG context: built menu for exact native tab");
+}
+
+void RefreshContextMenus(std::shared_ptr<HeaderRecord> const& record) {
+    if (!GroupsActive() || !record->button.get()) return;
+    auto tab = record->tab.get();
+    if (!tab) return;
+    auto& hooks = record->contextMenus;
+    hooks.erase(std::remove_if(hooks.begin(), hooks.end(),
+        [](auto const& hook) { return !hook->menu.get(); }), hooks.end());
+    VisitNativeItems(tab, [&](Inspectable const& item) {
+        auto container = tab.ContainerFromItem(item).try_as<c::TabViewItem>();
+        if (!container) return;
+        auto menu = container.ContextFlyout().try_as<c::MenuFlyout>();
+        if (!menu) return;
+        for (auto const& hook : hooks) if (hook->menu.get() == menu) return;
+
+        auto hook = std::make_shared<ContextMenuRecord>();
+        hook->menu = winrt::make_weak(menu);
+        std::weak_ptr<HeaderRecord> weak = record;
+        std::weak_ptr<ContextMenuRecord> weakHook = hook;
+        hooks.push_back(hook);
+        try {
+            hook->opening = menu.Opening([weak, weakHook](Inspectable const& sender, Inspectable const&) {
+                if (!GroupsActive()) return;
+                try {
+                    auto state = weak.lock();
+                    auto context = weakHook.lock();
+                    if (state && context) BuildTabContext(state, *context, sender.as<c::MenuFlyout>());
+                } catch (...) {
+                    ETG_LOG(L"ETG context: opening failed 0x%08X", unsigned(winrt::to_hresult()));
+                }
+            });
+        } catch (...) {
+            hooks.pop_back();
+            throw;
+        }
+        ETG_LOG(L"ETG context: hooked native tab menu");
+    });
+}
+
+void ScheduleContextRefresh(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
+    if (!diagnostics || !GroupsActive()) return;
+    Inspectable element{nullptr};
+    if (FAILED(diagnostics->GetIInspectableFromHandle(
+        handle, reinterpret_cast<::IInspectable**>(winrt::put_abi(element)))) || !element) return;
+    auto container = element.try_as<c::TabViewItem>();
+    if (!container) return;
+    auto queue = container.DispatcherQueue();
+    if (!queue || !queue.HasThreadAccess()) return;
+    // Resolve after the callback so the container and its bindings can settle.
+    queue.TryEnqueue([queue]() noexcept {
+        try {
+            if (!GroupsActive()) return;
+            std::vector<std::shared_ptr<HeaderRecord>> records;
+            {
+                std::lock_guard<std::mutex> lock(g_headersLock);
+                records = g_headers;
+            }
+            for (auto const& record : records)
+                if (record->queue == queue) RefreshContextMenus(record);
+        } catch (...) {
+            ETG_LOG(L"ETG context: refresh failed 0x%08X", unsigned(winrt::to_hresult()));
+        }
+    });
+}
+
+void RemoveContextMenus(HeaderRecord& record) noexcept {
+    for (auto const& hook : record.contextMenus) {
+        try {
+            if (auto menu = hook->menu.get()) {
+                menu.Opening(hook->opening);
+                ClearContextItems(*hook, menu);
+            }
+        } catch (...) {}
+    }
+    record.contextMenus.clear();
+}
+
 void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
     if (!diagnostics || g_stopping.load() || g_detached.load()) return;
     Inspectable element{nullptr};
@@ -558,6 +885,9 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
             ConnectGroupsMenu(record, button);
             target.TabStripHeader(button);
             ++g_installed;
+            try { RefreshContextMenus(record); } catch (...) {
+                ETG_LOG(L"ETG context: initial refresh failed 0x%08X", unsigned(winrt::to_hresult()));
+            }
             ETG_LOG(L"ETG header: installed handle=%llu thread=%lu",
                 static_cast<unsigned long long>(handle), GetCurrentThreadId());
         } catch (...) {
@@ -594,6 +924,7 @@ void RemoveHeaders() noexcept {
                         } catch (...) {}
                         record->openingRegistered = false;
                     }
+                    RemoveContextMenus(*record);
                     record->groups.clear();
                     if (tab && button && tab.TabStripHeader() == button.as<Inspectable>()) {
                         tab.ClearValue(c::TabView::TabStripHeaderProperty());
@@ -651,6 +982,8 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
                     GetCurrentThreadId());
         }
         if (explorerTabView) ScheduleHeader(diagnostics.get(), element.Handle);
+        if (mutation == Add && label && std::wcscmp(label, L"TabViewItem") == 0)
+            ScheduleContextRefresh(diagnostics.get(), element.Handle);
         return S_OK;
     } catch (...) {
         ETG_LOG(L"ETG header: callback failed 0x%08X", unsigned(winrt::to_hresult()));
