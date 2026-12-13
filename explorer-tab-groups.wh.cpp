@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 1B: read-only native XAML tab discovery
-// @version         0.1.3
+// @description     Stage 2: native Groups dropdown preview
+// @version         0.2.0
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -12,11 +12,12 @@
 
 // ==WindhawkModReadme==
 /*
-# Explorer Tab Groups - Stage 1B
+# Explorer Tab Groups - Stage 2
 
-Experimental diagnostics only. Disable other XAML diagnostics consumers
+Experimental Groups dropdown preview. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
-Logs Explorer tab-control and tab-item visual-tree events. No UI modification.
+Adds a native Groups dropdown to the existing Explorer tab strip.
+The menu is a visual preview only; no groups, tab changes, or persistence.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
 // ==/WindhawkModReadme==
@@ -27,6 +28,15 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #include <ocidl.h>
 #include <xamlom.h>
 #include <winrt/base.h>
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Markup.h>
+#include <memory>
+#include <vector>
 #include <atomic>
 #include <cwchar>
 #include <mutex>
@@ -72,7 +82,121 @@ bool HasVisibleExplorer() {
     return found;
 }
 
+
+namespace x = winrt::Microsoft::UI::Xaml;
+namespace c = winrt::Microsoft::UI::Xaml::Controls;
+namespace d = winrt::Microsoft::UI::Dispatching;
+using Inspectable = winrt::Windows::Foundation::IInspectable;
+
+constexpr wchar_t kGroupsXaml[] = LR"XAML(
+<DropDownButton xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ Height="28" Margin="8,0,6,0" Padding="8,2" CornerRadius="6"
+ VerticalAlignment="Center" Background="Transparent" BorderThickness="0">
+ <StackPanel Orientation="Horizontal" Spacing="6">
+  <FontIcon Glyph="&#xE8B7;" FontSize="14"/>
+  <TextBlock Text="Groups" FontSize="12"/>
+ </StackPanel>
+ <DropDownButton.Flyout>
+  <MenuFlyout Placement="BottomEdgeAlignedLeft">
+   <MenuFlyoutItem Text="Create new group (preview)" IsEnabled="False"/>
+  </MenuFlyout>
+ </DropDownButton.Flyout>
+</DropDownButton>)XAML";
+
+// The weak references are resolved only on their owning XAML UI thread.
+// The thread-safe dispatcher is used for install and cleanup.
+struct HeaderRecord {
+    winrt::weak_ref<c::TabView> tab;
+    winrt::weak_ref<c::DropDownButton> button;
+    d::DispatcherQueue queue{nullptr};
+};
+
+std::mutex g_headersLock;
+std::vector<std::shared_ptr<HeaderRecord>> g_headers;
+std::atomic<unsigned> g_installed{0};
+std::atomic<unsigned> g_removed{0};
+
+void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
+    if (!diagnostics || g_stopping.load() || g_detached.load()) return;
+    Inspectable element{nullptr};
+    HRESULT hr = diagnostics->GetIInspectableFromHandle(
+        handle, reinterpret_cast<::IInspectable**>(winrt::put_abi(element)));
+    if (FAILED(hr) || !element) {
+        ETG_LOG(L"ETG header: resolve failed 0x%08X", unsigned(hr));
+        return;
+    }
+    auto tab = element.try_as<c::TabView>();
+    if (!tab) return;
+    auto queue = tab.DispatcherQueue();
+    if (!queue || !queue.HasThreadAccess()) {
+        ETG_LOG(L"ETG header: wrong UI thread; skipped");
+        return;
+    }
+    auto record = std::make_shared<HeaderRecord>();
+    record->tab = winrt::make_weak(tab);
+    record->queue = queue;
+    {
+        std::lock_guard<std::mutex> lock(g_headersLock);
+        if (g_stopping.load() || g_detached.load()) return;
+        g_headers.push_back(record);
+    }
+    // Do not mutate the visual tree inside the diagnostics callback.
+    if (!queue.TryEnqueue([record, handle]() noexcept {
+        try {
+            if (g_stopping.load() || g_detached.load()) return;
+            auto target = record->tab.get();
+            if (!target || target.Name() != L"TabView" || !target.XamlRoot()) return;
+            const auto property = c::TabView::TabStripHeaderProperty();
+            if (target.TabStripHeader() ||
+                target.ReadLocalValue(property) != x::DependencyProperty::UnsetValue()) {
+                ETG_LOG(L"ETG header: already occupied; skipped");
+                return;
+            }
+            auto button = x::Markup::XamlReader::Load(kGroupsXaml).as<c::DropDownButton>();
+            record->button = winrt::make_weak(button);
+            target.TabStripHeader(button);
+            ++g_installed;
+            ETG_LOG(L"ETG header: installed handle=%llu thread=%lu",
+                static_cast<unsigned long long>(handle), GetCurrentThreadId());
+        } catch (...) {
+            ETG_LOG(L"ETG header: install failed 0x%08X", unsigned(winrt::to_hresult()));
+        }
+    })) {
+        ETG_LOG(L"ETG header: dispatcher rejected install");
+    }
+}
+
+void RemoveHeaders() noexcept {
+    // Swap rather than retain records for closed windows after disable.
+    std::vector<std::shared_ptr<HeaderRecord>> records;
+    {
+        std::lock_guard<std::mutex> lock(g_headersLock);
+        records.swap(g_headers);
+    }
+    // Stop/Detach prevents pending installation jobs from making further changes.
+    for (auto const& record : records) {
+        try {
+            record->queue.TryEnqueue([record]() noexcept {
+                try {
+                    auto tab = record->tab.get();
+                    auto button = record->button.get();
+                    if (tab && button && tab.TabStripHeader() == button.as<Inspectable>()) {
+                        tab.ClearValue(c::TabView::TabStripHeaderProperty());
+                        ++g_removed;
+                    }
+                } catch (...) {}
+            });
+        } catch (...) {}
+    }
+    // The DLL is pinned for this preview so late UI cleanup remains safe.
+    // Closed windows may already have disposed of their dispatcher/controls.
+    for (int i = 0; i < 30 && g_removed.load() < g_installed.load(); ++i)
+        Sleep(50);
+}
+
 struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::non_agile> {
+    winrt::com_ptr<IXamlDiagnostics> diagnostics;
+    explicit Watcher(winrt::com_ptr<IXamlDiagnostics> value) : diagnostics(std::move(value)) {}
     std::mutex observedLock;
     std::unordered_map<InstanceHandle, const wchar_t*> observed;
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(
@@ -87,8 +211,14 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
             label = L"TabView";
         else if (std::wcscmp(type, L"Microsoft.UI.Xaml.Controls.TabViewItem") == 0)
             label = L"TabViewItem";
+        bool explorerTabView = false;
         {
             std::lock_guard<std::mutex> lock(observedLock);
+            if (mutation == Add && label && std::wcscmp(label, L"TabView") == 0) {
+                auto parent = observed.find(relation.Parent);
+                explorerTabView = parent != observed.end() &&
+                    std::wcscmp(parent->second, L"ExplorerTabControl") == 0;
+            }
             if (mutation == Add && label) observed[element.Handle] = label;
             if (mutation == Remove) {
                 auto it = observed.find(element.Handle);
@@ -105,8 +235,12 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
                     static_cast<unsigned long long>(relation.Parent),
                     GetCurrentThreadId());
         }
+        if (explorerTabView) ScheduleHeader(diagnostics.get(), element.Handle);
         return S_OK;
-    } catch (...) { return S_OK; }
+    } catch (...) {
+        ETG_LOG(L"ETG header: callback failed 0x%08X", unsigned(winrt::to_hresult()));
+        return S_OK;
+    }
 
     HRESULT STDMETHODCALLTYPE OnElementStateChanged(
         InstanceHandle, VisualElementState, LPCWSTR) noexcept override {
@@ -238,7 +372,7 @@ DWORD WINAPI Worker(void*) noexcept {
                     if (WaitForSingleObject(g_stop, 250) != WAIT_TIMEOUT) break;
                 }
                 if (service && !g_stopping.load() && !g_detached.load()) {
-                    auto watcher = winrt::make_self<Watcher>();
+                    auto watcher = winrt::make_self<Watcher>(service.as<IXamlDiagnostics>());
                     auto callback = watcher.as<IVisualTreeServiceCallback2>();
                     // Advise off the XAML UI thread: the service may dispatch
                     // synchronously to that thread while enumerating the tree.
@@ -258,6 +392,8 @@ DWORD WINAPI Worker(void*) noexcept {
     } catch (...) {
         ETG_LOG(L"ETG XAML: worker exception 0x%08X", unsigned(winrt::to_hresult()));
     }
+    g_detached.store(true);
+    RemoveHeaders();
     // Release the service outside the lock to avoid reentrant COM deadlocks.
     winrt::com_ptr<IVisualTreeService3> release;
     {
@@ -291,7 +427,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 1B: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 2: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -328,6 +464,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 1B: stopped; subscribed=%d unadvise=0x%08X",
-           int(g_advised.load()), unsigned(g_cleanup.load()));
+    Wh_Log(L"ETG Stage 2: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+           int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
