@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 4: visual tab groups and expand/collapse
-// @version         0.4.3
+// @description     Stage 5A: reorder visual groups and track native tab order
+// @version         0.5.0
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -12,7 +12,7 @@
 
 // ==WindhawkModReadme==
 /*
-# Explorer Tab Groups - Stage 4
+# Explorer Tab Groups - Stage 5A
 
 Experimental in-memory tab grouping. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
@@ -21,7 +21,9 @@ Create named, colored groups from Groups or the native tab context menu.
 Colored group chips and tab accents reflect window-local membership.
 Click a chip to expand or collapse; tabs are hidden, never closed.
 Right-click a chip for group actions and a selectable list of its native tabs.
-At least one visible tab is preserved. Persistence and drag/drop are not implemented yet.
+Drag the small grip on a group chip to reorder the groups in this window.
+Group lists follow the native tab order. Native tab drag/drop is observed read-only.
+At least one visible tab is preserved. Cross-group tab drops and persistence are not implemented yet.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
 // ==/WindhawkModReadme==
@@ -36,8 +38,11 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #undef GetCurrentTime
 #endif
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
@@ -46,6 +51,7 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -150,6 +156,11 @@ struct MemberTitle {
     std::wstring name;
 };
 
+struct ChipVisual {
+    uint64_t id;
+    winrt::weak_ref<c::Button> button;
+};
+
 struct HeaderRecord {
     winrt::weak_ref<c::TabView> tab;
     winrt::weak_ref<c::DropDownButton> button;
@@ -171,6 +182,13 @@ struct HeaderRecord {
     winrt::event_token selectionToken{}, itemsToken{};
     bool selectionRegistered = false, itemsRegistered = false;
     bool visualPending = false;
+    std::vector<ChipVisual> chipVisuals;
+    uint64_t dragGroup = 0;
+    uint32_t dragPointer = 0;
+    float dragStartX = 0;
+    winrt::weak_ref<c::Border> dragGrip;
+    winrt::event_token nativeDragStart{}, nativeDragComplete{}, nativeDragOutside{};
+    bool nativeDragStartRegistered = false, nativeDragCompleteRegistered = false, nativeDragOutsideRegistered = false;
 };
 
 std::mutex g_headersLock;
@@ -1000,10 +1018,137 @@ void RefreshAccents(HeaderRecord& record, std::vector<NativeVisual> const& visua
     }
 }
 
+// Only reorder our own group model; never modify Explorer's tab collection.
+bool MoveGroup(HeaderRecord& record, uint64_t source, uint64_t target, bool after) {
+    auto& groups = record.groups;
+    auto from = std::find_if(groups.begin(), groups.end(), [source](auto const& g){return g.id == source;});
+    auto to = std::find_if(groups.begin(), groups.end(), [target](auto const& g){return g.id == target;});
+    if (from == groups.end() || to == groups.end() || from == to) return false;
+    auto src = from - groups.begin();
+    auto dst = to - groups.begin() + (after ? 1 : 0);
+    if (src < dst) --dst;
+    if (src == dst) return false;
+    if (src < dst) std::rotate(groups.begin()+src, groups.begin()+src+1, groups.begin()+dst+1);
+    else std::rotate(groups.begin()+dst, groups.begin()+src, groups.begin()+src+1);
+    return true;
+}
+
+// This is an in-process pointer gesture on our own grip, not a native
+// TabView drag/drop. Explorer cannot interpret it as moving a real tab.
+void ResetGroupDrag(HeaderRecord& record) noexcept {
+    c::Border grip{nullptr};
+    try { grip = record.dragGrip.get(); } catch (...) {}
+    record.dragGroup = 0;
+    record.dragPointer = 0;
+    record.dragGrip = winrt::weak_ref<c::Border>{};
+    if (grip) try { grip.ReleasePointerCaptures(); } catch (...) {}
+    for (auto const& visual : record.chipVisuals)
+        try { if (auto b = visual.button.get()) b.Opacity(1.0); } catch (...) {}
+}
+
+struct GroupDrop {
+    uint64_t target = 0;
+    bool after = false;
+};
+GroupDrop GetGroupDrop(HeaderRecord& record, x::Input::PointerRoutedEventArgs const& args) {
+    auto chips = record.chips.get();
+    auto scroll = record.chipScroll.get();
+    if (!chips || !scroll) return {};
+    auto viewport = args.GetCurrentPoint(scroll).Position();
+    if (viewport.X < 0 || viewport.Y < 0 || viewport.X > scroll.ActualWidth() ||
+        viewport.Y > scroll.ActualHeight()) return {};
+    auto point = args.GetCurrentPoint(chips).Position();
+    GroupDrop last{};
+    for (auto const& v : record.chipVisuals) {
+        auto button = v.button.get();
+        if (!button || button.ActualWidth() <= 0) continue;
+        auto left = button.TransformToVisual(chips).TransformPoint({0,0}).X;
+        auto width = button.ActualWidth();
+        if (point.X < left + width)
+            return {v.id, point.X >= left + width/2};
+        last = {v.id, true};
+    }
+    return last;
+}
+void ConnectGroupGrip(std::shared_ptr<HeaderRecord> const& record, c::Border const& grip,
+                      uint64_t id) {
+    std::weak_ptr<HeaderRecord> weak = record;
+    c::ToolTipService::SetToolTip(grip, winrt::box_value(winrt::hstring(L"Drag to reorder group")));
+    grip.PointerPressed([weak,id](Inspectable const& sender, x::Input::PointerRoutedEventArgs const& args) {
+        try {
+            auto state = weak.lock();
+            if (!GroupsActive() || !state || state->dragGroup || state->groups.size() < 2 ||
+                !FindGroup(*state,id)) return;
+            auto g = sender.as<c::Border>();
+            auto chips = state->chips.get();
+            if (!chips || !args.GetCurrentPoint(g).Properties().IsLeftButtonPressed()) return;
+            // Handle only the grip's left-button press, preserving right-click and
+            // ordinary clicks on the group chip itself.
+            args.Handled(true);
+            if (!g.CapturePointer(args.Pointer())) return;
+            state->dragGroup = id;
+            state->dragPointer = args.Pointer().PointerId();
+            state->dragGrip = winrt::make_weak(g);
+            state->dragStartX = args.GetCurrentPoint(chips).Position().X;
+        } catch (...) {
+            if (auto state = weak.lock()) ResetGroupDrag(*state);
+        }
+    });
+    grip.PointerMoved([weak,id](Inspectable const&, x::Input::PointerRoutedEventArgs const& args) {
+        try {
+            auto state = weak.lock();
+            if (!GroupsActive() || !state || state->dragGroup != id ||
+                state->dragPointer != args.Pointer().PointerId()) return;
+            args.Handled(true);
+            auto chips = state->chips.get();
+            if (!chips) return;
+            auto xPos = args.GetCurrentPoint(chips).Position().X;
+            auto drop = std::abs(xPos-state->dragStartX) >= 6 ? GetGroupDrop(*state,args) : GroupDrop{};
+            for (auto const& v : state->chipVisuals)
+                if (auto b = v.button.get()) b.Opacity(!drop.target ? 1.0 :
+                    v.id == id ? 0.55 : v.id == drop.target ? 0.78 : 1.0);
+        } catch (...) {}
+    });
+    grip.PointerReleased([weak,id](Inspectable const&, x::Input::PointerRoutedEventArgs const& args) {
+        try {
+            auto state = weak.lock();
+            if (!state || state->dragGroup != id || state->dragPointer != args.Pointer().PointerId()) return;
+            args.Handled(true);
+            GroupDrop drop{};
+            if (auto chips = state->chips.get()) {
+                auto px = args.GetCurrentPoint(chips).Position().X;
+                if (std::abs(px-state->dragStartX) >= 6) drop = GetGroupDrop(*state,args);
+            }
+            ResetGroupDrag(*state);
+            if (GroupsActive() && drop.target && MoveGroup(*state,id,drop.target,drop.after))
+                ETG_LOG(L"ETG group reorder: source=%llu target=%llu after=%d",
+                    static_cast<unsigned long long>(id), static_cast<unsigned long long>(drop.target),
+                    int(drop.after));
+            ScheduleVisualRefresh(state);
+        } catch (...) {
+            if (auto state = weak.lock()) {
+                ResetGroupDrag(*state);
+                ScheduleVisualRefresh(state);
+            }
+        }
+    });
+    auto cancel = [weak,id](Inspectable const&, x::Input::PointerRoutedEventArgs const& args) {
+        try {
+            if (auto state = weak.lock()) if (state->dragGroup == id &&
+                state->dragPointer == args.Pointer().PointerId()) {
+                ResetGroupDrag(*state);
+                ScheduleVisualRefresh(state);
+            }
+        } catch (...) {}
+    };
+    grip.PointerCanceled(cancel);
+    grip.PointerCaptureLost(cancel);
+}
+
 void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
     auto chips = record->chips.get();
     auto scroll = record->chipScroll.get();
-    if (!chips || !scroll) return;
+    if (!chips || !scroll || record->dragGroup) return;
     std::wstring signature;
     for (auto const& g : record->groups)
         signature += std::to_wstring(g.id) + L":" + std::to_wstring(g.color) + L":" +
@@ -1011,6 +1156,7 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
             std::to_wstring(g.name.size()) + L":" + g.name + L";";
     if (record->chipSignature == signature) return;
     ClearChipMenus(*record);
+    record->chipVisuals.clear();
     chips.Children().Clear();
     std::weak_ptr<HeaderRecord> weak = record;
     for (auto const& g : record->groups) {
@@ -1025,6 +1171,21 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
         c::StackPanel content;
         content.Orientation(c::Orientation::Horizontal);
         content.Spacing(5);
+        if (record->groups.size() > 1) {
+            // An unobtrusive dedicated grip avoids stealing native tab drags.
+            c::Border grip;
+            grip.Background(x::Media::SolidColorBrush(winrt::Windows::UI::Color{0,0,0,0}));
+            grip.Width(13);
+            grip.VerticalAlignment(x::VerticalAlignment::Stretch);
+            c::TextBlock dots;
+            dots.Text(L"\u22EE");
+            dots.FontSize(16);
+            dots.HorizontalAlignment(x::HorizontalAlignment::Center);
+            dots.VerticalAlignment(x::VerticalAlignment::Center);
+            grip.Child(dots);
+            ConnectGroupGrip(record,grip,g.id);
+            content.Children().Append(grip);
+        }
         auto dot = ColorIcon(g.color);
         dot.FontSize(10);
         content.Children().Append(dot);
@@ -1049,6 +1210,7 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
             catch (...) { ETG_LOG(L"ETG visual: toggle failed 0x%08X", unsigned(winrt::to_hresult())); }
         });
         ConnectChipMenu(record, chip, id);
+        record->chipVisuals.push_back({id,winrt::make_weak(chip)});
         chips.Children().Append(chip);
     }
     scroll.Visibility(record->groups.empty() ? x::Visibility::Collapsed : x::Visibility::Visible);
@@ -1062,6 +1224,14 @@ void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     if (!tab || !header || tab.TabStripHeader() != header.as<Inspectable>()) return;
     PruneGroups(*record, tab);
     auto visuals = SnapshotTabs(*record, tab);
+    // Explorer owns the actual tab order. Reflect it in each member list
+    // without moving any native tab or mutating TabItemsSource.
+    if (!visuals.empty()) for (auto& group : record->groups) {
+        std::vector<winrt::weak_ref<Inspectable>> ordered;
+        for (auto const& visual : visuals) if (visual.groupId == group.id)
+            ordered.push_back(winrt::make_weak(visual.item));
+        if (ordered.size() == group.members.size()) group.members = std::move(ordered);
+    }
     // Retain known names while members are hidden, but not after removal.
     auto& titles = record->memberTitles;
     titles.erase(std::remove_if(titles.begin(), titles.end(), [&](auto const& entry) {
@@ -1410,6 +1580,31 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
             } catch (...) {
                 ETG_LOG(L"ETG visual: native tab event registration failed 0x%08X", unsigned(winrt::to_hresult()));
             }
+            // Observe native drags only. Never modify their payload or
+            // accept a drop until the Explorer-specific behavior is verified.
+            try {
+                record->nativeDragStart = target.TabDragStarting([weak](auto const&, auto const& args) {
+                    try {
+                        if (!GroupsActive() || !weak.lock()) return;
+                        ETG_LOG(L"ETG native drag: starting item=%d", int(bool(args.Item())));
+                    } catch (...) {}
+                });
+                record->nativeDragStartRegistered = true;
+                record->nativeDragComplete = target.TabDragCompleted([weak](auto const&, auto const& args) {
+                    try {
+                        if (!GroupsActive()) return;
+                        ETG_LOG(L"ETG native drag: completed result=%d item=%d", int(args.DropResult()), int(bool(args.Item())));
+                        if (auto state = weak.lock()) ScheduleVisualRefresh(state);
+                    } catch (...) {}
+                });
+                record->nativeDragCompleteRegistered = true;
+                record->nativeDragOutside = target.TabDroppedOutside([weak](auto const&, auto const&) {
+                    try { if (GroupsActive() && weak.lock()) ETG_LOG(L"ETG native drag: outside"); } catch (...) {}
+                });
+                record->nativeDragOutsideRegistered = true;
+            } catch (...) {
+                ETG_LOG(L"ETG native drag: event registration failed 0x%08X", unsigned(winrt::to_hresult()));
+            }
             ScheduleVisualRefresh(record);
             try { RefreshContextMenus(record); } catch (...) {
                 ETG_LOG(L"ETG context: initial refresh failed 0x%08X", unsigned(winrt::to_hresult()));
@@ -1456,6 +1651,14 @@ void RemoveHeaders() noexcept {
                     if (tab && record->itemsRegistered) {
                         try { tab.TabItemsChanged(record->itemsToken); } catch (...) {}
                     }
+                    if (tab && record->nativeDragStartRegistered)
+                        try { tab.TabDragStarting(record->nativeDragStart); } catch (...) {}
+                    if (tab && record->nativeDragCompleteRegistered)
+                        try { tab.TabDragCompleted(record->nativeDragComplete); } catch (...) {}
+                    if (tab && record->nativeDragOutsideRegistered)
+                        try { tab.TabDroppedOutside(record->nativeDragOutside); } catch (...) {}
+                    ResetGroupDrag(*record);
+                    record->chipVisuals.clear();
                     ClearChipMenus(*record);
                     ClearVisuals(*record);
                     RemoveContextMenus(*record);
@@ -1723,7 +1926,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 4: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 5A: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
