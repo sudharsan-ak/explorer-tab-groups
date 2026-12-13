@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 1B: read-only native XAML tab discovery
-// @version         0.1.1
+// @version         0.1.2
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -72,7 +72,7 @@ bool HasVisibleExplorer() {
     return found;
 }
 
-struct Watcher final : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::non_agile> {
+struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::non_agile> {
     std::mutex observedLock;
     std::unordered_map<InstanceHandle, const wchar_t*> observed;
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(
@@ -114,7 +114,7 @@ struct Watcher final : winrt::implements<Watcher, IVisualTreeServiceCallback2, w
     }
 };
 
-struct Tap final : winrt::implements<Tap, IObjectWithSite, winrt::non_agile> {
+struct Tap : winrt::implements<Tap, IObjectWithSite, winrt::non_agile> {
     winrt::com_ptr<IUnknown> site;
     std::mutex siteLock;
 
@@ -161,7 +161,7 @@ struct Tap final : winrt::implements<Tap, IObjectWithSite, winrt::non_agile> {
     }
 };
 
-struct Factory final : winrt::implements<Factory, IClassFactory, winrt::non_agile> {
+struct Factory : winrt::implements<Factory, IClassFactory, winrt::non_agile> {
     HRESULT STDMETHODCALLTYPE CreateInstance(
         IUnknown* outer, REFIID iid, void** result) noexcept override {
         if (!result) return E_POINTER;
