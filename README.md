@@ -12,7 +12,7 @@ A standalone Windhawk mod in development for grouping tabs in Windows 11 File Ex
 - [ ] Save and reopen groups
 - [ ] Verify compatibility with Explorer Tab History
 
-## Stage 1B: Native tab discovery (v0.1.1)
+## Stage 1B: Native tab discovery (v0.1.2)
 
 Stage 1A confirmed WinUI 3 and the diagnostics export in Microsoft's internal framework module on the test machine.
 
