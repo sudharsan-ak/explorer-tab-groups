@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 5A: reorder visual groups and track native tab order
-// @version         0.5.0
+// @description     Stage 5B1: experimental inline group header placement
+// @version         0.5.1
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -12,7 +12,7 @@
 
 // ==WindhawkModReadme==
 /*
-# Explorer Tab Groups - Stage 5A
+# Explorer Tab Groups - Stage 5B1
 
 Experimental in-memory tab grouping. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
@@ -21,8 +21,9 @@ Create named, colored groups from Groups or the native tab context menu.
 Colored group chips and tab accents reflect window-local membership.
 Click a chip to expand or collapse; tabs are hidden, never closed.
 Right-click a chip for group actions and a selectable list of its native tabs.
-Drag the small grip on a group chip to reorder the groups in this window.
-Group lists follow the native tab order. Native tab drag/drop is observed read-only.
+Group headers are placed at the position of their first native member when possible.
+Fallback: Groups dropdown and original header area. Native tab order is not modified.
+Inline block reordering and cross-group drag/drop are future steps.
 At least one visible tab is preserved. Cross-group tab drops and persistence are not implemented yet.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
@@ -159,6 +160,19 @@ struct MemberTitle {
 struct ChipVisual {
     uint64_t id;
     winrt::weak_ref<c::Button> button;
+    winrt::weak_ref<c::Border> grip;
+};
+
+struct InlineSlot {
+    uint64_t id;
+    winrt::weak_ref<c::TabViewItem> anchor;
+    winrt::weak_ref<c::Button> button;
+    double offset = 0, width = 0;
+    bool trailing = false;
+};
+struct OwnedMargin {
+    winrt::weak_ref<c::TabViewItem> tab;
+    x::Thickness original{}, applied{};
 };
 
 struct HeaderRecord {
@@ -189,6 +203,16 @@ struct HeaderRecord {
     winrt::weak_ref<c::Border> dragGrip;
     winrt::event_token nativeDragStart{}, nativeDragComplete{}, nativeDragOutside{};
     bool nativeDragStartRegistered = false, nativeDragCompleteRegistered = false, nativeDragOutsideRegistered = false;
+    winrt::weak_ref<c::Grid> inlineHost;
+    winrt::weak_ref<x::FrameworkElement> inlineList;
+    winrt::weak_ref<c::Canvas> inlineCanvas;
+    std::vector<InlineSlot> inlineSlots;
+    std::vector<OwnedMargin> inlineMargins;
+    winrt::event_token inlineLayoutToken{};
+    bool inlineLayoutRegistered = false;
+    bool inlineBusy = false;
+    bool inlineUnavailable = false;
+    bool inlineMissingLogged = false;
 };
 
 std::mutex g_headersLock;
@@ -892,7 +916,10 @@ void RevealHidden(HiddenTab const& entry) {
             container.ClearValue(x::UIElement::VisibilityProperty());
 }
 
+void RemoveInlineHost(HeaderRecord& record) noexcept;
+
 void ClearVisuals(HeaderRecord& record) noexcept {
+    RemoveInlineHost(record);
     for (auto const& entry : record.hidden) {
         try { RevealHidden(entry); } catch (...) {}
     }
@@ -1145,6 +1172,301 @@ void ConnectGroupGrip(std::shared_ptr<HeaderRecord> const& record, c::Border con
     grip.PointerCaptureLost(cancel);
 }
 
+// Group headers are our own buttons on a transparent overlay, not fake
+// TabViewItems. Only reserve space using the tested native tab Margin.
+bool SameMargin(x::Thickness const& a, x::Thickness const& b) {
+    return a.Left == b.Left && a.Top == b.Top && a.Right == b.Right && a.Bottom == b.Bottom;
+}
+
+void RestoreInlineMargins(HeaderRecord& record) noexcept {
+    for (auto const& entry : record.inlineMargins) try {
+        if (auto tab = entry.tab.get())
+            if (SameMargin(tab.Margin(), entry.applied))
+                tab.ClearValue(x::FrameworkElement::MarginProperty());
+    } catch (...) {}
+    record.inlineMargins.clear();
+}
+
+void ResetInlinePlacement(HeaderRecord& record) noexcept {
+    const bool wasBusy = record.inlineBusy;
+    record.inlineBusy = true;
+    RestoreInlineMargins(record);
+    try {
+        auto canvas = record.inlineCanvas.get();
+        auto chips = record.chips.get();
+        auto scroll = record.chipScroll.get();
+        std::vector<c::Button> retained;
+        for (auto const& visual : record.chipVisuals)
+            if (auto chip = visual.button.get()) retained.push_back(chip);
+        if (canvas) canvas.Children().Clear();
+        // Reparent in the original model order, retaining the working fallback.
+        if (chips) {
+            chips.Children().Clear();
+            for (auto const& visual : record.chipVisuals) if (auto chip = visual.button.get()) {
+                chip.ClearValue(x::FrameworkElement::WidthProperty());
+                chip.Visibility(x::Visibility::Visible);
+                if (auto grip = visual.grip.get()) grip.Visibility(x::Visibility::Visible);
+                chips.Children().Append(chip);
+            }
+        }
+        if (scroll) scroll.Visibility(record.groups.empty() ? x::Visibility::Collapsed : x::Visibility::Visible);
+    } catch (...) {}
+    record.inlineSlots.clear();
+    record.inlineBusy = wasBusy;
+}
+
+void RemoveInlineHost(HeaderRecord& record) noexcept {
+    ResetInlinePlacement(record);
+    try {
+        auto tab = record.tab.get();
+        if (tab && record.inlineLayoutRegistered) tab.LayoutUpdated(record.inlineLayoutToken);
+    } catch (...) {}
+    record.inlineLayoutRegistered = false;
+    try {
+        auto host = record.inlineHost.get();
+        auto canvas = record.inlineCanvas.get();
+        if (host && canvas) {
+            uint32_t index = 0;
+            if (host.Children().IndexOf(canvas,index)) host.Children().RemoveAt(index);
+        }
+    } catch (...) {}
+    record.inlineCanvas = winrt::weak_ref<c::Canvas>{};
+    record.inlineHost = winrt::weak_ref<c::Grid>{};
+    record.inlineList = winrt::weak_ref<x::FrameworkElement>{};
+}
+
+x::FrameworkElement FindNamedVisual(x::DependencyObject const& parent, wchar_t const* name, int depth) {
+    if (!parent || depth < 0) return nullptr;
+    if (auto fe = parent.try_as<x::FrameworkElement>())
+        if (fe.Name() == name) return fe;
+    // These two named elements are in Explorer's TabView template, not the content.
+    const auto count = x::Media::VisualTreeHelper::GetChildrenCount(parent);
+    for (int i = 0; i < count; ++i) {
+        auto child = x::Media::VisualTreeHelper::GetChild(parent,i);
+        if (child.try_as<c::TabViewItem>()) continue;
+        if (auto found = FindNamedVisual(child,name,depth-1)) return found;
+    }
+    return nullptr;
+}
+
+void PositionInlineChips(HeaderRecord& record) {
+    if (!GroupsActive() || record.inlineBusy || record.inlineUnavailable || record.inlineSlots.empty()) return;
+    auto host = record.inlineHost.get();
+    auto list = record.inlineList.get();
+    auto canvas = record.inlineCanvas.get();
+    if (!host || !list || !canvas) return;
+    auto origin = list.TransformToVisual(host).TransformPoint({0,0});
+    const double minX = origin.X, maxX = minX + list.ActualWidth();
+    for (auto const& slot : record.inlineSlots) {
+        auto chip = slot.button.get();
+        auto anchor = slot.anchor.get();
+        if (!chip) continue;
+        bool visible = false;
+        if (anchor && anchor.Visibility() == x::Visibility::Visible && anchor.ActualWidth() > 0) {
+            auto pos = anchor.TransformToVisual(host).TransformPoint({0,0});
+            auto left = slot.trailing ? pos.X + anchor.ActualWidth() + slot.offset :
+                pos.X - slot.offset - slot.width;
+            auto top = pos.Y + (anchor.ActualHeight() - 28)/2;
+            // Never draw over the global Groups button, add tab button or
+            // scrolling controls. Offscreen headers remain in Groups menu.
+            visible = left >= minX - 0.5 && left + slot.width <= maxX + 0.5 &&
+                top >= -0.5 && top + 28 <= host.ActualHeight() + 0.5;
+            if (visible) {
+                if (std::abs(c::Canvas::GetLeft(chip)-left) > 0.25 ||
+                    std::isnan(c::Canvas::GetLeft(chip))) c::Canvas::SetLeft(chip,left);
+                if (std::abs(c::Canvas::GetTop(chip)-top) > 0.25 ||
+                    std::isnan(c::Canvas::GetTop(chip))) c::Canvas::SetTop(chip,top);
+            }
+        }
+        const auto vis = visible ? x::Visibility::Visible : x::Visibility::Collapsed;
+        if (chip.Visibility() != vis) chip.Visibility(vis);
+    }
+}
+
+bool EnsureInlineHost(std::shared_ptr<HeaderRecord> const& record, c::TabView const& tab) {
+    if (record->inlineUnavailable) return false;
+    if (auto canvas = record->inlineCanvas.get()) {
+        auto host = record->inlineHost.get();
+        if (host && x::Media::VisualTreeHelper::GetParent(canvas) == host.as<x::DependencyObject>()) return true;
+        RemoveInlineHost(*record);
+    }
+    auto grid = FindNamedVisual(tab,L"TabContainerGrid",7).try_as<c::Grid>();
+    auto list = FindNamedVisual(grid,L"TabListView",5);
+    if (!grid || !list) {
+        if (!record->inlineMissingLogged) {
+            record->inlineMissingLogged = true;
+            ETG_LOG(L"ETG inline: template anchors not found grid=%d list=%d; keeping header",
+                    int(bool(grid)),int(bool(list)));
+        }
+        return false;
+    }
+    c::Canvas canvas;
+    canvas.HorizontalAlignment(x::HorizontalAlignment::Stretch);
+    canvas.VerticalAlignment(x::VerticalAlignment::Stretch);
+    c::Grid::SetColumnSpan(canvas, static_cast<int32_t>((std::max)(1u,grid.ColumnDefinitions().Size())));
+    c::Grid::SetRowSpan(canvas, static_cast<int32_t>((std::max)(1u,grid.RowDefinitions().Size())));
+    record->inlineHost = winrt::make_weak(grid);
+    record->inlineList = winrt::make_weak(list);
+    record->inlineCanvas = winrt::make_weak(canvas);
+    grid.Children().Append(canvas);
+    std::weak_ptr<HeaderRecord> weak = record;
+    record->inlineLayoutToken = tab.LayoutUpdated([weak](auto const&, auto const&) {
+        try { if (auto state = weak.lock()) PositionInlineChips(*state); }
+        catch (...) {
+            if (auto state = weak.lock()) {
+                state->inlineUnavailable = true;
+                state->queue.TryEnqueue([state]() noexcept {
+                    RemoveInlineHost(*state);
+                    ETG_LOG(L"ETG inline: layout failed; restored fallback header");
+                });
+            }
+        }
+    });
+    record->inlineLayoutRegistered = true;
+    ETG_LOG(L"ETG inline: found native TabContainerGrid and TabListView");
+    // Read-only capability check for a later native ordering experiment.
+    try {
+        auto source = tab.TabItemsSource();
+        if (source) {
+            auto vector = source.try_as<winrt::Windows::Foundation::Collections::IVector<Inspectable>>();
+            ETG_LOG(L"ETG inline: source=%s IVector<IInspectable>=%d",
+                    winrt::get_class_name(source).c_str(),int(bool(vector)));
+        } else ETG_LOG(L"ETG inline: TabItemsSource is null");
+    } catch (...) { ETG_LOG(L"ETG inline: source capability unavailable"); }
+    return true;
+}
+
+struct InlineAnchorPlan {
+    uint64_t id;
+    size_t index;
+    bool trailing;
+};
+
+// The collapsed group keeps its original insertion boundary by borrowing
+// space from the next visible tab, or the right edge of the last visible tab.
+std::vector<InlineAnchorPlan> PlanInlineAnchors(
+    std::vector<uint64_t> const& memberships, std::vector<bool> const& visible) {
+    std::vector<InlineAnchorPlan> plans;
+    if (memberships.size() != visible.size()) return plans;
+    for (size_t i = 0; i < memberships.size(); ++i) {
+        auto id = memberships[i];
+        if (!id) continue;
+        bool seen = false;
+        for (auto const& plan : plans) if (plan.id == id) { seen=true; break; }
+        if (seen) continue;
+        size_t anchor = i;
+        while (anchor < visible.size() && !visible[anchor]) ++anchor;
+        if (anchor < visible.size()) plans.push_back({id,anchor,false});
+        else {
+            anchor = i;
+            while (anchor > 0 && !visible[anchor]) --anchor;
+            if (visible[anchor]) plans.push_back({id,anchor,true});
+        }
+    }
+    return plans;
+}
+
+void RefreshInlinePlacement(std::shared_ptr<HeaderRecord> const& record,
+                            c::TabView const& tab, std::vector<NativeVisual> const& visuals) {
+    if (record->inlineBusy || record->dragGroup || record->inlineUnavailable) return;
+    try {
+        if (record->groups.empty()) {
+            if (record->inlineCanvas.get()) RemoveInlineHost(*record);
+            return;
+        }
+        if (!EnsureInlineHost(record,tab)) return;
+        std::vector<uint64_t> memberships;
+        std::vector<bool> visible;
+        for (auto const& v : visuals) {
+            memberships.push_back(v.groupId);
+            visible.push_back(v.container && v.container.Visibility() == x::Visibility::Visible);
+        }
+        auto plans = PlanInlineAnchors(memberships,visible);
+        struct Desired {uint64_t id; c::TabViewItem anchor; c::Button button; double width; bool trailing;};
+        std::vector<Desired> desired;
+        for (auto const& plan : plans) {
+            auto group = FindGroup(*record,plan.id);
+            if (!group) continue;
+            if (!group->collapsed && (plan.trailing || memberships[plan.index] != plan.id)) continue;
+            auto anchor = visuals[plan.index].container;
+            if (!anchor) continue;
+            bool own = false;
+            for (auto const& m : record->inlineMargins)
+                if (m.tab.get() == anchor && SameMargin(anchor.Margin(),m.applied)) { own=true; break; }
+            if (!own && anchor.ReadLocalValue(x::FrameworkElement::MarginProperty()) != x::DependencyProperty::UnsetValue())
+                continue; // Never replace an Explorer/other mod binding.
+            for (auto const& v : record->chipVisuals) if (v.id == plan.id)
+                if (auto chip = v.button.get()) {
+                    const double width = (std::min)(145.0,(std::max)(88.0,70.0+6.0*group->name.size()));
+                    desired.push_back({plan.id,anchor,chip,width,plan.trailing});
+                    break;
+                }
+        }
+        bool same = desired.size() == record->inlineSlots.size();
+        if (same) for (size_t i=0;i<desired.size();++i) {
+            auto const& d=desired[i];
+            auto const& old=record->inlineSlots[i];
+            if (d.id!=old.id || d.anchor!=old.anchor.get() || d.button!=old.button.get() ||
+                d.width!=old.width || d.trailing!=old.trailing) {same=false;break;}
+        }
+        if (same) { PositionInlineChips(*record); return; }
+
+        ResetInlinePlacement(*record);
+        auto canvas = record->inlineCanvas.get();
+        auto chips = record->chips.get();
+        auto scroll = record->chipScroll.get();
+        if (!canvas || !chips || !scroll) return;
+        record->inlineBusy = true;
+        // Accumulate margins per anchor, then place each group within its gap.
+        for (auto const& d : desired) {
+            double leading = 0, trailing = 0;
+            for (auto const& other : desired) if (other.anchor == d.anchor) {
+                if (other.trailing) trailing += other.width+6;
+                else leading += other.width+6;
+            }
+            bool found = false;
+            for (auto const& m : record->inlineMargins) if (m.tab.get()==d.anchor) {found=true;break;}
+            if (!found) {
+                if (d.anchor.ReadLocalValue(x::FrameworkElement::MarginProperty()) != x::DependencyProperty::UnsetValue()) continue;
+                auto original = d.anchor.Margin();
+                auto value = original;
+                value.Left += leading;
+                value.Right += trailing;
+                record->inlineMargins.push_back({winrt::make_weak(d.anchor),original,value});
+                d.anchor.Margin(value);
+            }
+            double offset = 3;
+            // Leading headers are ordered from left to right; trailing headers
+            // are placed from the right edge of the preceding tab.
+            bool passed = false;
+            for (auto const& other : desired) if (other.anchor==d.anchor && other.trailing==d.trailing) {
+                if (other.id==d.id) {passed=true;continue;}
+                if (d.trailing ? !passed : passed) offset += other.width+6;
+            }
+            uint32_t index = 0;
+            if (!chips.Children().IndexOf(d.button,index)) continue;
+            chips.Children().RemoveAt(index);
+            for (auto const& v : record->chipVisuals) if (v.id==d.id)
+                if (auto grip = v.grip.get()) grip.Visibility(x::Visibility::Collapsed);
+            d.button.Width(d.width);
+            // Keep measured size; initial position is updated on native layout.
+            d.button.Visibility(x::Visibility::Collapsed);
+            canvas.Children().Append(d.button);
+            record->inlineSlots.push_back({d.id,winrt::make_weak(d.anchor),winrt::make_weak(d.button),
+                                          offset,d.width,d.trailing});
+        }
+        scroll.Visibility(chips.Children().Size() ? x::Visibility::Visible : x::Visibility::Collapsed);
+        record->inlineBusy = false;
+        ETG_LOG(L"ETG inline: anchored %u group headers",unsigned(record->inlineSlots.size()));
+        // LayoutUpdated will place the chips after the reserved space is measured.
+    } catch (...) {
+        record->inlineBusy = false;
+        record->inlineUnavailable = true;
+        RemoveInlineHost(*record);
+        ETG_LOG(L"ETG inline: placement unavailable; restored fallback 0x%08X",unsigned(winrt::to_hresult()));
+    }
+}
+
 void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
     auto chips = record->chips.get();
     auto scroll = record->chipScroll.get();
@@ -1155,6 +1477,7 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
             std::to_wstring(g.members.size()) + L":" + (g.collapsed ? L"1:" : L"0:") +
             std::to_wstring(g.name.size()) + L":" + g.name + L";";
     if (record->chipSignature == signature) return;
+    ResetInlinePlacement(*record);
     ClearChipMenus(*record);
     record->chipVisuals.clear();
     chips.Children().Clear();
@@ -1171,9 +1494,11 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
         c::StackPanel content;
         content.Orientation(c::Orientation::Horizontal);
         content.Spacing(5);
+        c::Border groupGrip{nullptr};
         if (record->groups.size() > 1) {
             // An unobtrusive dedicated grip avoids stealing native tab drags.
             c::Border grip;
+            groupGrip = grip;
             grip.Background(x::Media::SolidColorBrush(winrt::Windows::UI::Color{0,0,0,0}));
             grip.Width(13);
             grip.VerticalAlignment(x::VerticalAlignment::Stretch);
@@ -1210,7 +1535,9 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
             catch (...) { ETG_LOG(L"ETG visual: toggle failed 0x%08X", unsigned(winrt::to_hresult())); }
         });
         ConnectChipMenu(record, chip, id);
-        record->chipVisuals.push_back({id,winrt::make_weak(chip)});
+        winrt::weak_ref<c::Border> gripWeak;
+        if (groupGrip) gripWeak = winrt::make_weak(groupGrip);
+        record->chipVisuals.push_back({id,winrt::make_weak(chip),gripWeak});
         chips.Children().Append(chip);
     }
     scroll.Visibility(record->groups.empty() ? x::Visibility::Collapsed : x::Visibility::Visible);
@@ -1286,6 +1613,7 @@ void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     }
     RefreshAccents(*record, visuals);
     RefreshChips(record);
+    RefreshInlinePlacement(record,tab,visuals);
 }
 
 void ScheduleVisualRefresh(std::shared_ptr<HeaderRecord> const& record) {
@@ -1297,6 +1625,7 @@ void ScheduleVisualRefresh(std::shared_ptr<HeaderRecord> const& record) {
         catch (...) {
             ETG_LOG(L"ETG visual: refresh failed, revealing owned tabs 0x%08X", unsigned(winrt::to_hresult()));
             for (auto& group : record->groups) group.collapsed = false;
+            record->inlineUnavailable = true;
             ClearVisuals(*record);
             try { RefreshChips(record); } catch (...) {}
         }
@@ -1658,6 +1987,7 @@ void RemoveHeaders() noexcept {
                     if (tab && record->nativeDragOutsideRegistered)
                         try { tab.TabDroppedOutside(record->nativeDragOutside); } catch (...) {}
                     ResetGroupDrag(*record);
+                    RemoveInlineHost(*record);
                     record->chipVisuals.clear();
                     ClearChipMenus(*record);
                     ClearVisuals(*record);
@@ -1926,7 +2256,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 5A: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 5B1: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
