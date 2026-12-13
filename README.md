@@ -4,6 +4,7 @@ A standalone Windhawk mod in development for grouping tabs in Windows 11 File Ex
 
 ## Roadmap
 
+- [x] Confirm native WinUI runtime availability
 - [ ] Detect native WinUI tab controls
 - [ ] Add a Groups menu within the existing tab strip
 - [ ] Create named, colored groups
@@ -11,16 +12,17 @@ A standalone Windhawk mod in development for grouping tabs in Windows 11 File Ex
 - [ ] Save and reopen groups
 - [ ] Verify compatibility with Explorer Tab History
 
-## Stage 1A: Runtime discovery
+## Stage 1B: Native tab discovery (v0.1.1)
 
-1. Disable Explorer Tab History and exit UWPSpy for this isolated test.
-2. Create a new mod in Windhawk using [explorer-tab-groups.wh.cpp](explorer-tab-groups.wh.cpp).
-3. Compile, enable logging, and enable the mod.
-4. Open an Explorer window, then a second window. Check the logs for `ETG discovery` and `READY`.
-5. Disable the mod and verify Explorer continues working.
+Stage 1A confirmed WinUI 3 and the diagnostics export in Microsoft's internal framework module on the test machine.
 
-The discovery build does not change the UI, hook XAML, create groups, or save data. Runtime presence does not prove that XAML attachment will succeed.
+1. Disable Explorer Tab History, File Explorer Styler (if installed), and exit UWPSpy. Do not run competing XAML diagnostics consumers during this test.
+2. Update the standalone mod in Windhawk with [explorer-tab-groups.wh.cpp](explorer-tab-groups.wh.cpp).
+3. Compile, enable Mod logs, and open Explorer with several tabs.
+4. Verify logs for `attach result=0x00000000`, `subscribe result=0x00000000`, and `ADD TabView` / `ADD TabViewItem`.
+5. Open and close a tab, then test a second Explorer window. Send the log output.
+6. Disable the diagnostic mod and restart Windows Explorer before any retest or upgrade. The test DLL is retained until process exit to avoid unloading while diagnostics callbacks can still reference it.
 
-Target: Windows 11 with WinUI 3 Explorer tabs. Windows compilation and runtime testing are pending.
+No UI changes or persistence are implemented. Diagnostics attachment is limited to the first available connection per Explorer process. Windows compilation and runtime validation are pending.
 
-The separate [Explorer Tab History](https://github.com/sudharsan-ak/explorer-tab-history) mod is not modified or required.
+The independent [Explorer Tab History](https://github.com/sudharsan-ak/explorer-tab-history) mod remains unchanged.
