@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 5B1: experimental inline group header placement
-// @version         0.5.1
+// @description     Stage 5B2: native ordering discovery and contiguous group planning
+// @version         0.5.2
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -12,7 +12,7 @@
 
 // ==WindhawkModReadme==
 /*
-# Explorer Tab Groups - Stage 5B1
+# Explorer Tab Groups - Stage 5B2
 
 Experimental in-memory tab grouping. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
@@ -23,7 +23,8 @@ Click a chip to expand or collapse; tabs are hidden, never closed.
 Right-click a chip for group actions and a selectable list of its native tabs.
 Group headers are placed at the position of their first native member when possible.
 Fallback: Groups dropdown and original header area. Native tab order is not modified.
-Inline block reordering and cross-group drag/drop are future steps.
+Logs proposed contiguous group order and observes native drag order changes.
+No native collection writes are made. Inline block reordering and cross-group drag/drop remain future steps.
 At least one visible tab is preserved. Cross-group tab drops and persistence are not implemented yet.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
@@ -52,6 +53,7 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.h>
 #include <algorithm>
+#include <utility>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -213,6 +215,13 @@ struct HeaderRecord {
     bool inlineBusy = false;
     bool inlineUnavailable = false;
     bool inlineMissingLogged = false;
+    uint64_t pendingOrderGroup = 0;
+    winrt::weak_ref<Inspectable> pendingOrderAnchor;
+    winrt::weak_ref<Inspectable> pendingOrderAdded;
+    std::vector<winrt::weak_ref<Inspectable>> nativeDragBefore;
+    bool nativeOrderProbe = false;
+    bool nativeOrderProbeReady = false;
+    unsigned nativeDragChanges = 0;
 };
 
 std::mutex g_headersLock;
@@ -288,6 +297,10 @@ bool Assign(HeaderRecord& record, uint64_t id, Inspectable const& item) {
     // Create the weak reference before touching existing membership.
     auto weak = winrt::make_weak(item);
     if (!weak.get()) return false;
+    // Preserve the original group's first member as its insertion anchor.
+    record.pendingOrderGroup = id;
+    record.pendingOrderAnchor = group->members.empty() ? weak : group->members.front();
+    record.pendingOrderAdded = weak;
     group->members.push_back(weak);
     for (auto& other : record.groups) if (other.id != id) {
         other.members.erase(std::remove_if(other.members.begin(), other.members.end(),
@@ -893,6 +906,97 @@ std::vector<NativeVisual> SnapshotTabs(HeaderRecord& record, c::TabView const& t
         out.push_back({item, tab.ContainerFromItem(item).try_as<c::TabViewItem>(), id});
     });
     return out;
+}
+
+// Pure, stable ordering. Keep all unrelated tabs in their original relative
+// order. The existing group's first member retains its position relative to
+// unrelated tabs, even when the newly assigned tab was originally to its left.
+// Existing members preserve their native order; the added tab goes to the end.
+std::vector<size_t> PlanContiguousOrder(std::vector<uint64_t> const& memberships,
+                                       uint64_t group, size_t anchor, size_t added) {
+    std::vector<size_t> result;
+    if (!group || anchor >= memberships.size() || memberships[anchor] != group ||
+        added >= memberships.size() || memberships[added] != group)
+        return result;
+    for (size_t i = 0; i < memberships.size(); ++i) {
+        if (i == anchor) {
+            for (size_t j = 0; j < memberships.size(); ++j)
+                if (memberships[j] == group && j != added) result.push_back(j);
+            result.push_back(added);
+        }
+        if (memberships[i] != group) result.push_back(i);
+    }
+    return result;
+}
+
+void LogContiguousPlan(HeaderRecord& record, std::vector<NativeVisual> const& visuals) {
+    if (!record.pendingOrderGroup) return;
+    auto group = record.pendingOrderGroup;
+    auto anchor = record.pendingOrderAnchor.get();
+    auto added = record.pendingOrderAdded.get();
+    record.pendingOrderGroup = 0;
+    record.pendingOrderAnchor = winrt::weak_ref<Inspectable>{};
+    record.pendingOrderAdded = winrt::weak_ref<Inspectable>{};
+    std::vector<uint64_t> memberships;
+    size_t anchorIndex = visuals.size(), addedIndex = visuals.size();
+    for (size_t i = 0; i < visuals.size(); ++i) {
+        memberships.push_back(visuals[i].groupId);
+        if (anchor && visuals[i].item == anchor) anchorIndex = i;
+        if (added && visuals[i].item == added) addedIndex = i;
+    }
+    auto order = PlanContiguousOrder(memberships,group,anchorIndex,addedIndex);
+    std::wstring output;
+    bool changed = false;
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (i) output += L",";
+        output += std::to_wstring(order[i]+1);
+        changed |= i != order[i];
+    }
+    ETG_LOG(L"ETG order: group=%llu anchor=%u proposed old indices=[%s] changed=%d (read-only)",
+            static_cast<unsigned long long>(group),unsigned(anchorIndex+1),output.c_str(),int(changed));
+}
+
+void CaptureNativeOrder(HeaderRecord& record, c::TabView const& tab) {
+    record.nativeDragBefore.clear();
+    record.nativeDragChanges = 0;
+    record.nativeOrderProbe = true;
+    record.nativeOrderProbeReady = false;
+    VisitNativeItems(tab,[&](Inspectable const& item) {
+        record.nativeDragBefore.push_back(winrt::make_weak(item));
+    });
+    ETG_LOG(L"ETG order: drag before count=%u",unsigned(record.nativeDragBefore.size()));
+}
+
+void LogNativeOrderAfter(HeaderRecord& record, std::vector<NativeVisual> const& visuals) {
+    if (!record.nativeOrderProbeReady) return;
+    record.nativeOrderProbeReady = false;
+    std::wstring sourceOrder, spatialOrder;
+    std::vector<std::pair<double,size_t>> spatial;
+    auto host = record.inlineHost.get();
+    auto list = record.inlineList.get();
+    bool allFound = visuals.size() == record.nativeDragBefore.size();
+    for (size_t i=0;i<visuals.size();++i) {
+        size_t old = record.nativeDragBefore.size();
+        for (size_t j=0;j<record.nativeDragBefore.size();++j)
+            if (record.nativeDragBefore[j].get() == visuals[i].item) { old=j;break; }
+        if (i) sourceOrder += L",";
+        if (old == record.nativeDragBefore.size()) { sourceOrder += L"?"; allFound=false; }
+        else sourceOrder += std::to_wstring(old+1);
+        auto container = visuals[i].container;
+        if (host && list && container && container.Visibility() == x::Visibility::Visible &&
+            container.ActualWidth() > 0 && old < record.nativeDragBefore.size()) {
+            auto p = container.TransformToVisual(host).TransformPoint({0,0});
+            spatial.push_back({p.X,old+1});
+        }
+    }
+    std::sort(spatial.begin(),spatial.end());
+    for (auto const& pair : spatial) {
+        if (!spatialOrder.empty()) spatialOrder += L",";
+        spatialOrder += std::to_wstring(pair.second);
+    }
+    ETG_LOG(L"ETG order: drag after source=[%s] visible X=[%s] preserved=%d item-events=%u",
+        sourceOrder.c_str(),spatialOrder.c_str(),int(allFound),record.nativeDragChanges);
+    record.nativeDragBefore.clear();
 }
 
 bool OwnsHidden(HeaderRecord& record, NativeVisual const& v) {
@@ -1551,6 +1655,8 @@ void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     if (!tab || !header || tab.TabStripHeader() != header.as<Inspectable>()) return;
     PruneGroups(*record, tab);
     auto visuals = SnapshotTabs(*record, tab);
+    try { LogContiguousPlan(*record,visuals); LogNativeOrderAfter(*record,visuals); }
+    catch (...) { ETG_LOG(L"ETG order: read-only probe failed"); }
     // Explorer owns the actual tab order. Reflect it in each member list
     // without moving any native tab or mutating TabItemsSource.
     if (!visuals.empty()) for (auto& group : record->groups) {
@@ -1903,7 +2009,10 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
                 });
                 record->selectionRegistered = true;
                 record->itemsToken = target.TabItemsChanged([weak](auto const&, auto const&) {
-                    try { if (auto state = weak.lock()) ScheduleVisualRefresh(state); } catch (...) {}
+                    try { if (auto state = weak.lock()) {
+                        if (state->nativeOrderProbe) ++state->nativeDragChanges;
+                        ScheduleVisualRefresh(state);
+                    }} catch (...) {}
                 });
                 record->itemsRegistered = true;
             } catch (...) {
@@ -1914,7 +2023,9 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
             try {
                 record->nativeDragStart = target.TabDragStarting([weak](auto const&, auto const& args) {
                     try {
-                        if (!GroupsActive() || !weak.lock()) return;
+                        auto state = weak.lock();
+                        if (!GroupsActive() || !state) return;
+                        if (auto tab = state->tab.get()) CaptureNativeOrder(*state,tab);
                         ETG_LOG(L"ETG native drag: starting item=%d", int(bool(args.Item())));
                     } catch (...) {}
                 });
@@ -1923,7 +2034,11 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
                     try {
                         if (!GroupsActive()) return;
                         ETG_LOG(L"ETG native drag: completed result=%d item=%d", int(args.DropResult()), int(bool(args.Item())));
-                        if (auto state = weak.lock()) ScheduleVisualRefresh(state);
+                        if (auto state = weak.lock()) {
+                            state->nativeOrderProbeReady = state->nativeOrderProbe;
+                            state->nativeOrderProbe = false;
+                            ScheduleVisualRefresh(state);
+                        }
                     } catch (...) {}
                 });
                 record->nativeDragCompleteRegistered = true;
