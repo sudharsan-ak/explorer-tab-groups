@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 4: visual tab groups and expand/collapse
-// @version         0.4.0
+// @version         0.4.1
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -20,6 +20,7 @@ Adds a native Groups dropdown to the existing Explorer tab strip.
 Create named, colored groups from Groups or the native tab context menu.
 Colored group chips and tab accents reflect window-local membership.
 Click a chip to expand or collapse; tabs are hidden, never closed.
+Right-click a chip for group actions and a selectable list of its native tabs.
 At least one visible tab is preserved. Persistence and drag/drop are not implemented yet.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
@@ -140,6 +141,15 @@ struct TabAccent {
     unsigned color = 0;
 };
 
+struct ChipMenu {
+    winrt::weak_ref<c::MenuFlyout> menu;
+    winrt::event_token opening{};
+};
+struct MemberTitle {
+    winrt::weak_ref<Inspectable> item;
+    std::wstring name;
+};
+
 struct HeaderRecord {
     winrt::weak_ref<c::TabView> tab;
     winrt::weak_ref<c::DropDownButton> button;
@@ -155,6 +165,8 @@ struct HeaderRecord {
     winrt::weak_ref<c::ScrollViewer> chipScroll;
     std::vector<HiddenTab> hidden;
     std::vector<TabAccent> accents;
+    std::vector<ChipMenu> chipMenus;
+    std::vector<MemberTitle> memberTitles;
     std::wstring chipSignature;
     winrt::event_token selectionToken{}, itemsToken{};
     bool selectionRegistered = false, itemsRegistered = false;
@@ -243,19 +255,29 @@ bool Assign(HeaderRecord& record, uint64_t id, Inspectable const& item) {
     return true;
 }
 
-std::wstring MemberName(c::TabView const& tab, Inspectable const& item) {
+std::wstring MemberName(HeaderRecord& record, c::TabView const& tab, Inspectable const& item) {
+    // Cache the real native title by identity before hiding the container.
+    // A virtualized or temporarily unrealized tab can still be identified.
+    std::wstring title;
     try {
         auto container = tab.ContainerFromItem(item);
         if (container) {
             auto name = x::Automation::AutomationProperties::GetName(container);
-            if (!name.empty()) return std::wstring(name.c_str());
-            auto nativeTab = container.try_as<c::TabViewItem>();
-            if (nativeTab) {
-                auto title = winrt::unbox_value_or<winrt::hstring>(nativeTab.Header(), winrt::hstring{});
-                if (!title.empty()) return std::wstring(title.c_str());
+            if (!name.empty()) title = name.c_str();
+            else if (auto nativeTab = container.try_as<c::TabViewItem>()) {
+                auto header = winrt::unbox_value_or<winrt::hstring>(nativeTab.Header(), winrt::hstring{});
+                if (!header.empty()) title = header.c_str();
             }
         }
     } catch (...) {}
+    for (auto& cached : record.memberTitles) if (cached.item.get() == item) {
+        if (!title.empty()) cached.name = title;
+        return cached.name;
+    }
+    if (!title.empty()) {
+        record.memberTitles.push_back({winrt::make_weak(item), title});
+        return title;
+    }
     return L"Explorer tab";
 }
 
@@ -542,6 +564,8 @@ HWND ExplorerOwner(HWND hwnd) {
 
 void ScheduleVisualRefresh(std::shared_ptr<HeaderRecord> const& record);
 void ToggleGroup(std::shared_ptr<HeaderRecord> const& record, uint64_t id);
+void QueueSelectMember(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
+                       winrt::weak_ref<Inspectable> target);
 
 void EditGroup(std::shared_ptr<HeaderRecord> record, uint64_t id, HWND owner,
                winrt::weak_ref<Inspectable> selectedWeak) {
@@ -631,6 +655,68 @@ c::MenuFlyoutItem ActionItem(std::wstring const& text,
     return item;
 }
 
+// Both the main Groups dropdown and the chip's right-click menu share
+// the same actions and identity-based member list.
+void BuildGroupActions(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
+    winrt::Windows::Foundation::Collections::IVector<c::MenuFlyoutItemBase> const& items) {
+    auto tab = record->tab.get();
+    if (!GroupsActive() || !tab) return;
+    auto group = FindGroup(*record, id);
+    if (!group) return;
+    auto selected = tab.SelectedItem();
+    const bool active = HasMember(*group, selected);
+    items.Append(ActionItem(group->collapsed ? L"Expand group" : L"Collapse group", record,
+        [id](auto const& state) { ToggleGroup(state, id); }, !group->members.empty()));
+    items.Append(ActionItem(active ? L"Remove current tab" : L"Add current tab", record,
+        [id, active](auto const& state) {
+            auto t = state->tab.get();
+            if (!t) return;
+            auto current = t.SelectedItem();
+            if (!current) return;
+            auto g = FindGroup(*state, id);
+            if (!g) return;
+            if (active) {
+                if (HasMember(*g, current)) Unassign(*state, current);
+            } else Assign(*state, id, current);
+        }, bool(selected)));
+    items.Append(ActionItem(L"Rename / change color", record,
+        [id](auto const& state) { QueueEdit(state, id); }));
+    items.Append(ActionItem(L"Ungroup (keep tabs open)", record,
+        [id](auto const& state) {
+            auto& groups = state->groups;
+            groups.erase(std::remove_if(groups.begin(), groups.end(),
+                [id](auto const& g) { return g.id == id; }), groups.end());
+        }));
+    items.Append(c::MenuFlyoutSeparator());
+    c::MenuFlyoutItem heading;
+    heading.Text(L"Tabs in group");
+    heading.IsEnabled(false);
+    items.Append(heading);
+    bool any = false;
+    for (auto const& member : group->members) {
+        if (auto item = member.get()) {
+            auto title = MemberName(*record, tab, item);
+            if (item == selected) title += L" \u2713";
+            auto entry = ActionItem(title, record, [id, member](auto const& state) {
+                QueueSelectMember(state, id, member);
+            });
+            c::FontIcon folder;
+            folder.FontFamily(x::Media::FontFamily(L"Segoe MDL2 Assets"));
+            folder.Glyph(L"\uE8B7");
+            folder.FontSize(16);
+            entry.Icon(folder);
+            items.Append(entry);
+            any = true;
+        }
+    }
+    if (!any) {
+        c::MenuFlyoutItem empty;
+        empty.Text(L"No tabs in group");
+        empty.IsEnabled(false);
+        items.Append(empty);
+    }
+}
+
 void BuildGroupsMenu(std::shared_ptr<HeaderRecord> const& record, c::MenuFlyout const& menu) {
     auto tab = record->tab.get();
     if (!GroupsActive() || !tab) return;
@@ -643,50 +729,49 @@ void BuildGroupsMenu(std::shared_ptr<HeaderRecord> const& record, c::MenuFlyout 
     if (record->groups.empty()) return;
     items.Append(c::MenuFlyoutSeparator());
     for (auto const& group : record->groups) {
-        const auto id = group.id;
-        const bool active = HasMember(group, selected);
         c::MenuFlyoutSubItem sub;
         auto title = group.name + L" (" + std::to_wstring(group.members.size()) + L")";
-        if (active) title += L" \u2713";
+        if (HasMember(group, selected)) title += L" \u2713";
         sub.Text(winrt::hstring(title));
         sub.Icon(ColorIcon(group.color));
-        auto children = sub.Items();
-        children.Append(ActionItem(group.collapsed ? L"Expand group" : L"Collapse group", record,
-            [id](auto const& state) { ToggleGroup(state, id); }, !group.members.empty()));
-        children.Append(ActionItem(active ? L"Remove current tab" : L"Add current tab", record,
-            [id, active](auto const& state) {
-                auto t = state->tab.get();
-                if (!t) return;
-                auto current = t.SelectedItem();
-                if (!current) return;
-                auto g = FindGroup(*state, id);
-                if (!g) return;
-                if (active) {
-                    // Never remove membership from an unrelated group.
-                    if (HasMember(*g, current)) Unassign(*state, current);
-                } else Assign(*state, id, current);
-            }, bool(selected)));
-        children.Append(ActionItem(L"Rename / change color", record,
-            [id](auto const& state) { QueueEdit(state, id); }));
-        children.Append(ActionItem(L"Ungroup (keep tabs open)", record,
-            [id](auto const& state) {
-                auto& groups = state->groups;
-                groups.erase(std::remove_if(groups.begin(), groups.end(),
-                    [id](auto const& g) { return g.id == id; }), groups.end());
-            }));
-        if (!group.members.empty()) {
-            children.Append(c::MenuFlyoutSeparator());
-            for (auto const& member : group.members) {
-                if (auto item = member.get()) {
-                    c::MenuFlyoutItem entry;
-                    entry.Text(winrt::hstring(MemberName(tab, item)));
-                    entry.IsEnabled(false); // individual switching is a later stage
-                    children.Append(entry);
-                }
-            }
-        }
+        BuildGroupActions(record, group.id, sub.Items());
         items.Append(sub);
     }
+}
+
+void ClearChipMenus(HeaderRecord& record) noexcept {
+    for (auto const& entry : record.chipMenus) {
+        try {
+            if (auto menu = entry.menu.get()) {
+                menu.Opening(entry.opening);
+                menu.Hide();
+                menu.Items().Clear();
+            }
+        } catch (...) {}
+    }
+    record.chipMenus.clear();
+}
+
+void ConnectChipMenu(std::shared_ptr<HeaderRecord> const& record, c::Button const& chip, uint64_t id) {
+    c::MenuFlyout menu;
+    std::weak_ptr<HeaderRecord> weak = record;
+    const auto token = menu.Opening([weak, id](Inspectable const& sender, Inspectable const&) {
+        if (!GroupsActive()) return;
+        try {
+            auto state = weak.lock();
+            if (!state) return;
+            auto tab = state->tab.get();
+            if (!tab) return;
+            PruneGroups(*state, tab);
+            auto items = sender.as<c::MenuFlyout>().Items();
+            items.Clear();
+            BuildGroupActions(state, id, items);
+        } catch (...) {
+            ETG_LOG(L"ETG groups: chip menu failed 0x%08X", unsigned(winrt::to_hresult()));
+        }
+    });
+    record->chipMenus.push_back({winrt::make_weak(menu), token});
+    chip.ContextFlyout(menu);
 }
 
 void ConnectGroupsMenu(std::shared_ptr<HeaderRecord> const& record, c::DropDownButton const& button) {
@@ -893,6 +978,7 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
             std::to_wstring(g.members.size()) + L":" + (g.collapsed ? L"1:" : L"0:") +
             std::to_wstring(g.name.size()) + L":" + g.name + L";";
     if (record->chipSignature == signature) return;
+    ClearChipMenus(*record);
     chips.Children().Clear();
     std::weak_ptr<HeaderRecord> weak = record;
     for (auto const& g : record->groups) {
@@ -925,11 +1011,12 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
         x::Automation::AutomationProperties::SetName(chip, winrt::hstring(
             g.name + (g.collapsed ? L", expand group" : L", collapse group")));
         c::ToolTipService::SetToolTip(chip, winrt::box_value(winrt::hstring(
-            g.name + (g.collapsed ? L" - expand group" : L" - collapse group (one tab must remain visible)"))));
+            g.name + (g.collapsed ? L" - click to expand" : L" - click to collapse (one tab must remain visible)") + L"; right-click for tabs")));
         chip.Click([weak,id](auto const&, auto const&) {
             try { if (auto state = weak.lock()) ToggleGroup(state,id); }
             catch (...) { ETG_LOG(L"ETG visual: toggle failed 0x%08X", unsigned(winrt::to_hresult())); }
         });
+        ConnectChipMenu(record, chip, id);
         chips.Children().Append(chip);
     }
     scroll.Visibility(record->groups.empty() ? x::Visibility::Collapsed : x::Visibility::Visible);
@@ -943,6 +1030,15 @@ void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     if (!tab || !header || tab.TabStripHeader() != header.as<Inspectable>()) return;
     PruneGroups(*record, tab);
     auto visuals = SnapshotTabs(*record, tab);
+    // Retain known names while members are hidden, but not after removal.
+    auto& titles = record->memberTitles;
+    titles.erase(std::remove_if(titles.begin(), titles.end(), [&](auto const& entry) {
+        auto item = entry.item.get();
+        if (!item) return true;
+        for (auto const& group : record->groups) if (HasMember(group, item)) return false;
+        return true;
+    }), titles.end());
+    for (auto const& v : visuals) if (v.groupId) MemberName(*record, tab, v.item);
     auto selected = tab.SelectedItem();
     // Keyboard shortcuts or native selection can activate a hidden item.
     // Auto-expand that group rather than leave the active tab invisible.
@@ -1003,6 +1099,45 @@ void ScheduleVisualRefresh(std::shared_ptr<HeaderRecord> const& record) {
             try { RefreshChips(record); } catch (...) {}
         }
     })) record->visualPending = false;
+}
+
+// Queue after the flyout click. Expand the real group first, then select
+// the exact existing model item. Never create or navigate a new tab.
+void QueueSelectMember(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
+                       winrt::weak_ref<Inspectable> target) {
+    if (!GroupsActive()) return;
+    record->queue.TryEnqueue([record, id, target]() noexcept {
+        try {
+            if (!GroupsActive()) return;
+            auto tab = record->tab.get();
+            auto header = record->header.get();
+            auto item = target.get();
+            if (!tab || !header || tab.TabStripHeader() != header.as<Inspectable>() ||
+                !item || !ItemPresent(tab, item)) return;
+            auto group = FindGroup(*record, id);
+            if (!group || !HasMember(*group, item)) return;
+            group->collapsed = false;
+            ApplyGroupVisuals(record);
+            // Revalidate after the native layout change; a stale menu click
+            // must not select a closed or moved tab.
+            if (!GroupsActive() || !ItemPresent(tab, item)) return;
+            group = FindGroup(*record, id);
+            if (!group || !HasMember(*group, item)) return;
+            auto container = tab.ContainerFromItem(item).try_as<c::TabViewItem>();
+            if (container && container.Visibility() != x::Visibility::Visible) {
+                ETG_LOG(L"ETG groups: member visibility unavailable; selection skipped");
+                return;
+            }
+            tab.SelectedItem(item);
+            ETG_LOG(L"ETG groups: member selected=%d", int(tab.SelectedItem() == item));
+            ScheduleVisualRefresh(record);
+        } catch (...) {
+            ETG_LOG(L"ETG groups: member selection failed 0x%08X", unsigned(winrt::to_hresult()));
+            for (auto& group : record->groups) group.collapsed = false;
+            ClearVisuals(*record);
+            try { RefreshChips(record); } catch (...) {}
+        }
+    });
 }
 
 Inspectable ContextTarget(c::TabView const& tab, c::MenuFlyout const& menu) {
@@ -1289,8 +1424,10 @@ void RemoveHeaders() noexcept {
                     if (tab && record->itemsRegistered) {
                         try { tab.TabItemsChanged(record->itemsToken); } catch (...) {}
                     }
+                    ClearChipMenus(*record);
                     ClearVisuals(*record);
                     RemoveContextMenus(*record);
+                    record->memberTitles.clear();
                     record->groups.clear();
                     auto header = record->header.get();
                     if (tab && header && tab.TabStripHeader() == header.as<Inspectable>()) {
