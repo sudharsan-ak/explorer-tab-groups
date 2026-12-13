@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 4: visual tab groups and expand/collapse
-// @version         0.4.2
+// @version         0.4.3
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -665,9 +665,17 @@ void BuildGroupActions(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
     if (!group) return;
     auto selected = tab.SelectedItem();
     const bool active = HasMember(*group, selected);
-    items.Append(ActionItem(group->collapsed ? L"Expand group" : L"Collapse group", record,
+    auto appendAction = [&](c::Symbol symbol, c::MenuFlyoutItem const& item) {
+        c::SymbolIcon icon;
+        icon.Symbol(symbol);
+        item.Icon(icon);
+        items.Append(item);
+    };
+    appendAction(group->collapsed ? c::Symbol::OpenPane : c::Symbol::ClosePane,
+        ActionItem(group->collapsed ? L"Expand group" : L"Collapse group", record,
         [id](auto const& state) { ToggleGroup(state, id); }, !group->members.empty()));
-    items.Append(ActionItem(active ? L"Remove current tab" : L"Add current tab", record,
+    appendAction(active ? c::Symbol::Remove : c::Symbol::Add,
+        ActionItem(active ? L"Remove current tab" : L"Add current tab", record,
         [id, active](auto const& state) {
             auto t = state->tab.get();
             if (!t) return;
@@ -679,9 +687,9 @@ void BuildGroupActions(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
                 if (HasMember(*g, current)) Unassign(*state, current);
             } else Assign(*state, id, current);
         }, bool(selected)));
-    items.Append(ActionItem(L"Rename / change color", record,
+    appendAction(c::Symbol::Edit, ActionItem(L"Rename / change color", record,
         [id](auto const& state) { QueueEdit(state, id); }));
-    items.Append(ActionItem(L"Ungroup (keep tabs open)", record,
+    appendAction(c::Symbol::ClearSelection, ActionItem(L"Ungroup (keep tabs open)", record,
         [id](auto const& state) {
             auto& groups = state->groups;
             groups.erase(std::remove_if(groups.begin(), groups.end(),
