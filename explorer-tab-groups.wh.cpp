@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 2: native Groups dropdown preview
-// @version         0.2.0
+// @description     Stage 3: create and manage named tab groups
+// @version         0.3.0
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -12,12 +12,13 @@
 
 // ==WindhawkModReadme==
 /*
-# Explorer Tab Groups - Stage 2
+# Explorer Tab Groups - Stage 3
 
-Experimental Groups dropdown preview. Disable other XAML diagnostics consumers
+Experimental in-memory tab grouping. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
 Adds a native Groups dropdown to the existing Explorer tab strip.
-The menu is a visual preview only; no groups, tab changes, or persistence.
+Create named, colored groups and assign the active tab from the Groups menu.
+Group membership is window-local and is not persisted or rendered inline yet.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
 // ==/WindhawkModReadme==
@@ -35,6 +36,12 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
+#include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.UI.h>
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <vector>
 #include <atomic>
@@ -91,30 +98,310 @@ using Inspectable = winrt::Windows::Foundation::IInspectable;
 constexpr wchar_t kGroupsXaml[] = LR"XAML(
 <DropDownButton xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  Height="28" Margin="8,0,6,0" Padding="8,2" CornerRadius="6"
- VerticalAlignment="Center" Background="Transparent" BorderThickness="0">
+ VerticalAlignment="Center" Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}"
+ Foreground="{ThemeResource TextFillColorPrimaryBrush}" BorderThickness="0">
  <StackPanel Orientation="Horizontal" Spacing="6">
-  <FontIcon Glyph="&#xE8B7;" FontSize="14"/>
-  <TextBlock Text="Groups" FontSize="12"/>
+  <FontIcon Glyph="&#xE8B7;" FontSize="14" Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+  <TextBlock Text="Groups" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
  </StackPanel>
  <DropDownButton.Flyout>
-  <MenuFlyout Placement="BottomEdgeAlignedLeft">
-   <MenuFlyoutItem Text="Create new group (preview)" IsEnabled="False"/>
-  </MenuFlyout>
+  <MenuFlyout Placement="BottomEdgeAlignedLeft"/>
  </DropDownButton.Flyout>
 </DropDownButton>)XAML";
 
 // The weak references are resolved only on their owning XAML UI thread.
 // The thread-safe dispatcher is used for install and cleanup.
+struct Group {
+    uint64_t id = 0;
+    std::wstring name;
+    unsigned color = 0;
+    std::vector<winrt::weak_ref<Inspectable>> members;
+};
+
 struct HeaderRecord {
     winrt::weak_ref<c::TabView> tab;
     winrt::weak_ref<c::DropDownButton> button;
     d::DispatcherQueue queue{nullptr};
+    std::vector<Group> groups;
+    uint64_t nextGroupId = 1;
+    winrt::weak_ref<c::ContentDialog> dialog;
+    winrt::event_token openingToken{};
+    bool openingRegistered = false;
 };
 
 std::mutex g_headersLock;
 std::vector<std::shared_ptr<HeaderRecord>> g_headers;
 std::atomic<unsigned> g_installed{0};
 std::atomic<unsigned> g_removed{0};
+
+
+constexpr struct GroupColor {
+    const wchar_t* name;
+    uint8_t r, g, b;
+} kColors[] = {
+    {L"Blue", 49, 112, 199}, {L"Purple", 142, 83, 194},
+    {L"Green", 40, 148, 96}, {L"Orange", 218, 126, 37},
+    {L"Red", 206, 67, 73}, {L"Teal", 21, 145, 151},
+    {L"Pink", 204, 85, 153}, {L"Gray", 117, 125, 135}
+};
+
+bool GroupsActive() { return !g_stopping.load() && !g_detached.load(); }
+
+Group* FindGroup(HeaderRecord& record, uint64_t id) {
+    for (auto& group : record.groups) if (group.id == id) return &group;
+    return nullptr;
+}
+
+std::wstring TrimName(std::wstring name) {
+    const auto first = name.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return {};
+    return name.substr(first, name.find_last_not_of(L" \t\r\n") - first + 1);
+}
+
+// Resolve membership by the native data item identity, never by location,
+// title, or visual index. If the source cannot be enumerated, weak refs
+// are retained until they expire rather than guessing that a tab closed.
+bool ItemPresent(c::TabView const& tab, Inspectable const& item) {
+    if (!item) return false;
+    try {
+        auto source = tab.TabItemsSource();
+        if (source) {
+            auto iterable = source.try_as<winrt::Windows::Foundation::Collections::IIterable<Inspectable>>();
+            if (!iterable) return true;
+            for (auto const& value : iterable) if (value == item) return true;
+            return false;
+        }
+        for (auto const& value : tab.TabItems()) if (value == item) return true;
+        return false;
+    } catch (...) { return true; }
+}
+
+void PruneGroups(HeaderRecord& record, c::TabView const& tab) {
+    for (auto& group : record.groups) {
+        group.members.erase(std::remove_if(group.members.begin(), group.members.end(),
+            [&](auto const& weak) { return !ItemPresent(tab, weak.get()); }), group.members.end());
+    }
+}
+
+bool HasMember(Group const& group, Inspectable const& item) {
+    if (!item) return false;
+    for (auto const& member : group.members) if (member.get() == item) return true;
+    return false;
+}
+
+void Unassign(HeaderRecord& record, Inspectable const& item) {
+    for (auto& group : record.groups)
+        group.members.erase(std::remove_if(group.members.begin(), group.members.end(),
+            [&](auto const& weak) { return weak.get() == item; }), group.members.end());
+}
+
+bool Assign(HeaderRecord& record, uint64_t id, Inspectable const& item) {
+    auto group = FindGroup(record, id);
+    if (!group || !item) return false;
+    if (HasMember(*group, item)) return true;
+    // Create the weak reference before touching existing membership.
+    auto weak = winrt::make_weak(item);
+    if (!weak.get()) return false;
+    group->members.push_back(weak);
+    for (auto& other : record.groups) if (other.id != id) {
+        other.members.erase(std::remove_if(other.members.begin(), other.members.end(),
+            [&](auto const& member) { return member.get() == item; }), other.members.end());
+    }
+    ETG_LOG(L"ETG groups: assigned tab to group=%llu", static_cast<unsigned long long>(id));
+    return true;
+}
+
+std::wstring MemberName(c::TabView const& tab, Inspectable const& item) {
+    try {
+        auto container = tab.ContainerFromItem(item);
+        if (container) {
+            auto name = x::Automation::AutomationProperties::GetName(container);
+            if (!name.empty()) return std::wstring(name.c_str());
+            auto nativeTab = container.try_as<c::TabViewItem>();
+            if (nativeTab) {
+                auto title = winrt::unbox_value_or<winrt::hstring>(nativeTab.Header(), winrt::hstring{});
+                if (!title.empty()) return std::wstring(title.c_str());
+            }
+        }
+    } catch (...) {}
+    return L"Explorer tab";
+}
+
+c::FontIcon ColorIcon(unsigned color) {
+    auto const& rgb = kColors[color % ARRAYSIZE(kColors)];
+    c::FontIcon icon;
+    icon.Glyph(L"\u25CF");
+    icon.FontSize(14);
+    icon.Foreground(x::Media::SolidColorBrush(winrt::Windows::UI::Color{255, rgb.r, rgb.g, rgb.b}));
+    return icon;
+}
+
+winrt::fire_and_forget EditGroup(std::shared_ptr<HeaderRecord> record, uint64_t id) {
+    try {
+        if (!GroupsActive() || record->dialog.get()) co_return;
+        auto tab = record->tab.get();
+        if (!tab || !tab.XamlRoot()) co_return;
+        auto existing = id ? FindGroup(*record, id) : nullptr;
+        if (id && !existing) co_return;
+        auto selected = tab.SelectedItem();
+        if (!id && !selected) co_return;
+        winrt::weak_ref<Inspectable> selectedWeak;
+        if (!id) selectedWeak = winrt::make_weak(selected);
+        selected = nullptr;
+
+        c::ContentDialog dialog;
+        dialog.XamlRoot(tab.XamlRoot());
+        dialog.Title(winrt::box_value(winrt::hstring(id ? L"Edit group" : L"Create group")));
+        dialog.PrimaryButtonText(id ? L"Save" : L"Create");
+        dialog.CloseButtonText(L"Cancel");
+        dialog.DefaultButton(c::ContentDialogButton::Primary);
+
+        c::StackPanel panel;
+        panel.Spacing(12);
+        c::TextBox name;
+        name.Header(winrt::box_value(winrt::hstring(L"Group name")));
+        name.MaxLength(48);
+        name.Text(winrt::hstring(existing ? existing->name :
+            L"Group " + std::to_wstring(record->nextGroupId)));
+        c::ComboBox color;
+        color.Header(winrt::box_value(winrt::hstring(L"Color")));
+        color.HorizontalAlignment(x::HorizontalAlignment::Stretch);
+        for (auto const& rgb : kColors) color.Items().Append(winrt::box_value(winrt::hstring(rgb.name)));
+        color.SelectedIndex(existing ? static_cast<int>(existing->color) : 0);
+        panel.Children().Append(name);
+        panel.Children().Append(color);
+        dialog.Content(panel);
+        record->dialog = winrt::make_weak(dialog);
+        auto weakDialog = winrt::make_weak(dialog);
+        name.TextChanged([weakDialog](Inspectable const& sender, c::TextChangedEventArgs const&) {
+            try {
+                if (auto dlg = weakDialog.get())
+                    dlg.IsPrimaryButtonEnabled(!TrimName(std::wstring(sender.as<c::TextBox>().Text().c_str())).empty());
+            } catch (...) {}
+        });
+        auto result = co_await dialog.ShowAsync();
+        record->dialog = winrt::weak_ref<c::ContentDialog>{};
+        if (!GroupsActive() || result != c::ContentDialogResult::Primary) co_return;
+        auto title = TrimName(std::wstring(name.Text().c_str()));
+        int index = color.SelectedIndex();
+        if (title.empty() || index < 0 || index >= int(ARRAYSIZE(kColors))) co_return;
+        if (id) {
+            if (auto group = FindGroup(*record, id)) {
+                group->name = std::move(title);
+                group->color = unsigned(index);
+            }
+        } else {
+            auto item = selectedWeak.get();
+            if (!item || !ItemPresent(tab, item)) co_return;
+            auto newId = record->nextGroupId++;
+            record->groups.push_back(Group{newId, std::move(title), unsigned(index), {}});
+            try {
+                if (!Assign(*record, newId, item)) record->groups.pop_back();
+                else ETG_LOG(L"ETG groups: created group=%llu", static_cast<unsigned long long>(newId));
+            } catch (...) {
+                record->groups.pop_back();
+                throw;
+            }
+        }
+    } catch (...) {
+        record->dialog = winrt::weak_ref<c::ContentDialog>{};
+        ETG_LOG(L"ETG groups: dialog failed 0x%08X", unsigned(winrt::to_hresult()));
+    }
+}
+
+void QueueEdit(std::shared_ptr<HeaderRecord> const& record, uint64_t id) {
+    record->queue.TryEnqueue([record, id]() { if (GroupsActive()) EditGroup(record, id); });
+}
+
+// All callbacks act only on this window's native TabView and in-memory model.
+template<class Action>
+c::MenuFlyoutItem ActionItem(std::wstring const& text,
+    std::shared_ptr<HeaderRecord> const& record, Action action, bool enabled = true) {
+    c::MenuFlyoutItem item;
+    item.Text(winrt::hstring(text));
+    item.IsEnabled(enabled);
+    std::weak_ptr<HeaderRecord> weak = record;
+    item.Click([weak, action](auto const&, auto const&) {
+        if (!GroupsActive()) return;
+        try {
+            if (auto state = weak.lock()) action(state);
+        } catch (...) {
+            ETG_LOG(L"ETG groups: action failed 0x%08X", unsigned(winrt::to_hresult()));
+        }
+    });
+    return item;
+}
+
+void BuildGroupsMenu(std::shared_ptr<HeaderRecord> const& record, c::MenuFlyout const& menu) {
+    auto tab = record->tab.get();
+    if (!GroupsActive() || !tab) return;
+    PruneGroups(*record, tab);
+    auto selected = tab.SelectedItem();
+    auto items = menu.Items();
+    items.Clear();
+    items.Append(ActionItem(L"Create new group", record,
+        [](auto const& state) { QueueEdit(state, 0); }, bool(selected)));
+    if (record->groups.empty()) return;
+    items.Append(c::MenuFlyoutSeparator());
+    for (auto const& group : record->groups) {
+        const auto id = group.id;
+        const bool active = HasMember(group, selected);
+        c::MenuFlyoutSubItem sub;
+        auto title = group.name + L" (" + std::to_wstring(group.members.size()) + L")";
+        if (active) title += L" \u2713";
+        sub.Text(winrt::hstring(title));
+        sub.Icon(ColorIcon(group.color));
+        auto children = sub.Items();
+        children.Append(ActionItem(active ? L"Remove current tab" : L"Add current tab", record,
+            [id, active](auto const& state) {
+                auto t = state->tab.get();
+                if (!t) return;
+                auto current = t.SelectedItem();
+                if (!current) return;
+                auto g = FindGroup(*state, id);
+                if (!g) return;
+                if (active) {
+                    // Never remove membership from an unrelated group.
+                    if (HasMember(*g, current)) Unassign(*state, current);
+                } else Assign(*state, id, current);
+            }, bool(selected)));
+        children.Append(ActionItem(L"Rename / change color", record,
+            [id](auto const& state) { QueueEdit(state, id); }));
+        children.Append(ActionItem(L"Ungroup (keep tabs open)", record,
+            [id](auto const& state) {
+                auto& groups = state->groups;
+                groups.erase(std::remove_if(groups.begin(), groups.end(),
+                    [id](auto const& g) { return g.id == id; }), groups.end());
+            }));
+        if (!group.members.empty()) {
+            children.Append(c::MenuFlyoutSeparator());
+            for (auto const& member : group.members) {
+                if (auto item = member.get()) {
+                    c::MenuFlyoutItem entry;
+                    entry.Text(winrt::hstring(MemberName(tab, item)));
+                    entry.IsEnabled(false); // individual switching is a later stage
+                    children.Append(entry);
+                }
+            }
+        }
+        items.Append(sub);
+    }
+}
+
+void ConnectGroupsMenu(std::shared_ptr<HeaderRecord> const& record, c::DropDownButton const& button) {
+    auto menu = button.Flyout().as<c::MenuFlyout>();
+    std::weak_ptr<HeaderRecord> weak = record;
+    record->openingToken = menu.Opening([weak](Inspectable const& sender, Inspectable const&) {
+        if (!GroupsActive()) return;
+        try {
+            if (auto state = weak.lock()) BuildGroupsMenu(state, sender.as<c::MenuFlyout>());
+        } catch (...) {
+            ETG_LOG(L"ETG groups: menu failed 0x%08X", unsigned(winrt::to_hresult()));
+        }
+    });
+    record->openingRegistered = true;
+    BuildGroupsMenu(record, menu);
+}
 
 void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
     if (!diagnostics || g_stopping.load() || g_detached.load()) return;
@@ -154,6 +441,7 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
             }
             auto button = x::Markup::XamlReader::Load(kGroupsXaml).as<c::DropDownButton>();
             record->button = winrt::make_weak(button);
+            ConnectGroupsMenu(record, button);
             target.TabStripHeader(button);
             ++g_installed;
             ETG_LOG(L"ETG header: installed handle=%llu thread=%lu",
@@ -180,6 +468,19 @@ void RemoveHeaders() noexcept {
                 try {
                     auto tab = record->tab.get();
                     auto button = record->button.get();
+                    try {
+                        if (auto dialog = record->dialog.get()) dialog.Hide();
+                    } catch (...) {}
+                    if (button && record->openingRegistered) {
+                        try {
+                            auto menu = button.Flyout().as<c::MenuFlyout>();
+                            menu.Opening(record->openingToken);
+                            menu.Hide();
+                            menu.Items().Clear();
+                        } catch (...) {}
+                        record->openingRegistered = false;
+                    }
+                    record->groups.clear();
                     if (tab && button && tab.TabStripHeader() == button.as<Inspectable>()) {
                         tab.ClearValue(c::TabView::TabStripHeaderProperty());
                         ++g_removed;
@@ -427,7 +728,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 2: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 3: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
