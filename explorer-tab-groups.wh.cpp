@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 3: create and manage named tab groups
-// @version         0.3.3
+// @description     Stage 4: visual tab groups and expand/collapse
+// @version         0.4.0
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -12,13 +12,15 @@
 
 // ==WindhawkModReadme==
 /*
-# Explorer Tab Groups - Stage 3
+# Explorer Tab Groups - Stage 4
 
 Experimental in-memory tab grouping. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
 Adds a native Groups dropdown to the existing Explorer tab strip.
 Create named, colored groups from Groups or the native tab context menu.
-Group membership is window-local and is not persisted or rendered inline yet.
+Colored group chips and tab accents reflect window-local membership.
+Click a chip to expand or collapse; tabs are hidden, never closed.
+At least one visible tab is preserved. Persistence and drag/drop are not implemented yet.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
 // ==/WindhawkModReadme==
@@ -34,6 +36,7 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #endif
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
@@ -117,12 +120,24 @@ struct Group {
     std::wstring name;
     unsigned color = 0;
     std::vector<winrt::weak_ref<Inspectable>> members;
+    bool collapsed = false;
 };
 
 struct ContextMenuRecord {
     winrt::weak_ref<c::MenuFlyout> menu;
     winrt::event_token opening{};
     std::vector<winrt::weak_ref<c::MenuFlyoutItemBase>> inserted;
+};
+
+struct HiddenTab {
+    winrt::weak_ref<Inspectable> item;
+    winrt::weak_ref<c::TabViewItem> container;
+};
+struct TabAccent {
+    winrt::weak_ref<c::Grid> root;
+    winrt::weak_ref<c::Border> marker;
+    winrt::weak_ref<c::TabViewItem> container;
+    unsigned color = 0;
 };
 
 struct HeaderRecord {
@@ -135,6 +150,15 @@ struct HeaderRecord {
     winrt::event_token openingToken{};
     bool openingRegistered = false;
     std::vector<std::shared_ptr<ContextMenuRecord>> contextMenus;
+    winrt::weak_ref<c::StackPanel> header;
+    winrt::weak_ref<c::StackPanel> chips;
+    winrt::weak_ref<c::ScrollViewer> chipScroll;
+    std::vector<HiddenTab> hidden;
+    std::vector<TabAccent> accents;
+    std::wstring chipSignature;
+    winrt::event_token selectionToken{}, itemsToken{};
+    bool selectionRegistered = false, itemsRegistered = false;
+    bool visualPending = false;
 };
 
 std::mutex g_headersLock;
@@ -516,6 +540,9 @@ HWND ExplorerOwner(HWND hwnd) {
     return root;
 }
 
+void ScheduleVisualRefresh(std::shared_ptr<HeaderRecord> const& record);
+void ToggleGroup(std::shared_ptr<HeaderRecord> const& record, uint64_t id);
+
 void EditGroup(std::shared_ptr<HeaderRecord> record, uint64_t id, HWND owner,
                winrt::weak_ref<Inspectable> selectedWeak) {
     try {
@@ -557,6 +584,7 @@ void EditGroup(std::shared_ptr<HeaderRecord> record, uint64_t id, HWND owner,
                 throw;
             }
         }
+        ScheduleVisualRefresh(record);
     } catch (...) {
         record->dialog.store(nullptr);
         ETG_LOG(L"ETG groups: dialog failed 0x%08X", unsigned(winrt::to_hresult()));
@@ -595,7 +623,7 @@ c::MenuFlyoutItem ActionItem(std::wstring const& text,
     item.Click([weak, action](auto const&, auto const&) {
         if (!GroupsActive()) return;
         try {
-            if (auto state = weak.lock()) action(state);
+            if (auto state = weak.lock()) { action(state); ScheduleVisualRefresh(state); }
         } catch (...) {
             ETG_LOG(L"ETG groups: action failed 0x%08X", unsigned(winrt::to_hresult()));
         }
@@ -623,6 +651,8 @@ void BuildGroupsMenu(std::shared_ptr<HeaderRecord> const& record, c::MenuFlyout 
         sub.Text(winrt::hstring(title));
         sub.Icon(ColorIcon(group.color));
         auto children = sub.Items();
+        children.Append(ActionItem(group.collapsed ? L"Expand group" : L"Collapse group", record,
+            [id](auto const& state) { ToggleGroup(state, id); }, !group.members.empty()));
         children.Append(ActionItem(active ? L"Remove current tab" : L"Add current tab", record,
             [id, active](auto const& state) {
                 auto t = state->tab.get();
@@ -685,6 +715,294 @@ void VisitNativeItems(c::TabView const& tab, Visit visit) {
     } else {
         for (auto const& item : tab.TabItems()) visit(item);
     }
+}
+
+// This model operates only on actual TabView data items, not tab titles or paths.
+struct NativeVisual {
+    Inspectable item{nullptr};
+    c::TabViewItem container{nullptr};
+    uint64_t groupId = 0;
+};
+
+std::vector<NativeVisual> SnapshotTabs(HeaderRecord& record, c::TabView const& tab) {
+    std::vector<NativeVisual> out;
+    VisitNativeItems(tab, [&](Inspectable const& item) {
+        if (!item) return;
+        uint64_t id = 0;
+        for (auto const& group : record.groups)
+            if (HasMember(group, item)) { id = group.id; break; }
+        out.push_back({item, tab.ContainerFromItem(item).try_as<c::TabViewItem>(), id});
+    });
+    return out;
+}
+
+bool OwnsHidden(HeaderRecord& record, NativeVisual const& v) {
+    for (auto const& hidden : record.hidden)
+        if (hidden.item.get() == v.item && hidden.container.get() == v.container) return true;
+    return false;
+}
+
+bool CanHide(HeaderRecord& record, NativeVisual const& v) {
+    // An unrealized tab will be revisited when its visual is created.
+    if (!v.container) return true;
+    if (OwnsHidden(record, v) && v.container.Visibility() == x::Visibility::Collapsed) return true;
+    // Do not overwrite Explorer's binding or another local visibility value.
+    return v.container.Visibility() == x::Visibility::Visible &&
+        v.container.ReadLocalValue(x::UIElement::VisibilityProperty()) == x::DependencyProperty::UnsetValue();
+}
+
+void RevealHidden(HiddenTab const& entry) {
+    if (auto container = entry.container.get())
+        if (container.Visibility() == x::Visibility::Collapsed)
+            container.ClearValue(x::UIElement::VisibilityProperty());
+}
+
+void ClearVisuals(HeaderRecord& record) noexcept {
+    for (auto const& entry : record.hidden) {
+        try { RevealHidden(entry); } catch (...) {}
+    }
+    record.hidden.clear();
+    for (auto const& accent : record.accents) {
+        try {
+            auto root = accent.root.get();
+            auto marker = accent.marker.get();
+            if (root && marker) {
+                uint32_t index = 0;
+                if (root.Children().IndexOf(marker, index)) root.Children().RemoveAt(index);
+            }
+        } catch (...) {}
+    }
+    record.accents.clear();
+    record.chipSignature.clear();
+}
+
+bool GroupHidden(HeaderRecord& record, uint64_t id) {
+    auto group = FindGroup(record, id);
+    return group && group->collapsed;
+}
+
+// Keep the native selected tab visible; never create/close a tab to collapse.
+void ToggleGroup(std::shared_ptr<HeaderRecord> const& record, uint64_t id) {
+    if (!GroupsActive()) return;
+    auto tab = record->tab.get();
+    if (!tab) return;
+    PruneGroups(*record, tab);
+    auto group = FindGroup(*record, id);
+    if (!group) return;
+    if (group->collapsed) {
+        group->collapsed = false;
+        ScheduleVisualRefresh(record);
+        return;
+    }
+    auto visuals = SnapshotTabs(*record, tab);
+    if (group->members.empty() || visuals.empty()) return;
+    auto selected = tab.SelectedItem();
+    Inspectable alternative{nullptr};
+    bool foundMember = false;
+    for (auto const& v : visuals) {
+        if (v.groupId == id) {
+            foundMember = true;
+            if (!CanHide(*record, v)) {
+                ETG_LOG(L"ETG visual: native visibility owned externally; collapse skipped");
+                return;
+            }
+        } else if (!GroupHidden(*record, v.groupId) && v.container &&
+                   v.container.Visibility() == x::Visibility::Visible && !alternative) {
+            alternative = v.item;
+        }
+    }
+    if (!foundMember || !alternative) {
+        ETG_LOG(L"ETG visual: collapse declined; keep one visible native tab");
+        return;
+    }
+    if (HasMember(*group, selected)) {
+        tab.SelectedItem(alternative);
+        if (tab.SelectedItem() != alternative) {
+            ETG_LOG(L"ETG visual: native selection did not change; collapse skipped");
+            return;
+        }
+    }
+    group = FindGroup(*record, id);
+    if (!group) return;
+    group->collapsed = true;
+    ScheduleVisualRefresh(record);
+}
+
+c::Grid FindTabLayout(c::TabViewItem const& tab) {
+    // UWPSpy confirmed the direct template grid is called LayoutRoot.
+    const auto count = x::Media::VisualTreeHelper::GetChildrenCount(tab);
+    for (int i = 0; i < count; ++i) {
+        auto grid = x::Media::VisualTreeHelper::GetChild(tab, i).try_as<c::Grid>();
+        if (grid && grid.Name() == L"LayoutRoot") return grid;
+    }
+    return nullptr;
+}
+
+void RefreshAccents(HeaderRecord& record, std::vector<NativeVisual> const& visuals) {
+    // Delete only our own overlay. Never restyle Explorer's native templates.
+    auto& accents = record.accents;
+    for (auto i = accents.begin(); i != accents.end();) {
+        auto container = i->container.get();
+        auto root = i->root.get();
+        auto marker = i->marker.get();
+        bool keep = false;
+        if (container && root && marker) {
+            for (auto const& v : visuals) if (v.container == container) {
+                auto group = FindGroup(record, v.groupId);
+                keep = group && group->color == i->color && FindTabLayout(container) == root;
+                break;
+            }
+            uint32_t index = 0;
+            if (!root.Children().IndexOf(marker, index)) keep = false;
+            else if (!keep) root.Children().RemoveAt(index);
+        }
+        if (keep) ++i; else i = accents.erase(i);
+    }
+    for (auto const& v : visuals) {
+        auto group = FindGroup(record, v.groupId);
+        if (!v.container || !group || !group->id) continue;
+        bool exists = false;
+        for (auto const& a : accents) if (a.container.get() == v.container) { exists = true; break; }
+        if (exists) continue;
+        auto root = FindTabLayout(v.container);
+        if (!root) continue;
+        auto const& rgb = kColors[group->color % ARRAYSIZE(kColors)];
+        c::Border marker;
+        marker.Background(x::Media::SolidColorBrush(winrt::Windows::UI::Color{255,rgb.r,rgb.g,rgb.b}));
+        marker.Height(3);
+        marker.Margin(x::Thickness{8,0,8,1});
+        marker.VerticalAlignment(x::VerticalAlignment::Bottom);
+        marker.HorizontalAlignment(x::HorizontalAlignment::Stretch);
+        marker.IsHitTestVisible(false);
+        c::Grid::SetColumnSpan(marker, static_cast<int32_t>((std::max)(1u, root.ColumnDefinitions().Size())));
+        c::Grid::SetRowSpan(marker, static_cast<int32_t>((std::max)(1u, root.RowDefinitions().Size())));
+        accents.push_back({winrt::make_weak(root), winrt::make_weak(marker),
+                           winrt::make_weak(v.container), group->color});
+        try { root.Children().Append(marker); }
+        catch (...) { accents.pop_back(); throw; }
+    }
+}
+
+void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
+    auto chips = record->chips.get();
+    auto scroll = record->chipScroll.get();
+    if (!chips || !scroll) return;
+    std::wstring signature;
+    for (auto const& g : record->groups)
+        signature += std::to_wstring(g.id) + L":" + std::to_wstring(g.color) + L":" +
+            std::to_wstring(g.members.size()) + L":" + (g.collapsed ? L"1:" : L"0:") +
+            std::to_wstring(g.name.size()) + L":" + g.name + L";";
+    if (record->chipSignature == signature) return;
+    chips.Children().Clear();
+    std::weak_ptr<HeaderRecord> weak = record;
+    for (auto const& g : record->groups) {
+        c::Button chip;
+        chip.Height(28);
+        chip.MaxWidth(145);
+        chip.Padding(x::Thickness{7,2,7,2});
+        chip.CornerRadius(x::CornerRadius{6,6,6,6});
+        auto const& rgb = kColors[g.color % ARRAYSIZE(kColors)];
+        chip.BorderBrush(x::Media::SolidColorBrush(winrt::Windows::UI::Color{255,rgb.r,rgb.g,rgb.b}));
+        chip.BorderThickness(x::Thickness{1,1,1,1});
+        c::StackPanel content;
+        content.Orientation(c::Orientation::Horizontal);
+        content.Spacing(5);
+        auto dot = ColorIcon(g.color);
+        dot.FontSize(10);
+        content.Children().Append(dot);
+        c::TextBlock label;
+        label.FontSize(12);
+        label.MaxWidth(92);
+        label.TextTrimming(x::TextTrimming::CharacterEllipsis);
+        label.Text(winrt::hstring(g.name + L" (" + std::to_wstring(g.members.size()) + L")"));
+        content.Children().Append(label);
+        c::TextBlock caret;
+        caret.FontSize(11);
+        caret.Text(g.collapsed ? L"\u25B8" : L"\u25BE");
+        content.Children().Append(caret);
+        chip.Content(content);
+        auto id = g.id;
+        x::Automation::AutomationProperties::SetName(chip, winrt::hstring(
+            g.name + (g.collapsed ? L", expand group" : L", collapse group")));
+        c::ToolTipService::SetToolTip(chip, winrt::box_value(winrt::hstring(
+            g.name + (g.collapsed ? L" - expand group" : L" - collapse group (one tab must remain visible)"))));
+        chip.Click([weak,id](auto const&, auto const&) {
+            try { if (auto state = weak.lock()) ToggleGroup(state,id); }
+            catch (...) { ETG_LOG(L"ETG visual: toggle failed 0x%08X", unsigned(winrt::to_hresult())); }
+        });
+        chips.Children().Append(chip);
+    }
+    scroll.Visibility(record->groups.empty() ? x::Visibility::Collapsed : x::Visibility::Visible);
+    record->chipSignature = std::move(signature);
+}
+
+void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
+    if (!GroupsActive()) return;
+    auto tab = record->tab.get();
+    auto header = record->header.get();
+    if (!tab || !header || tab.TabStripHeader() != header.as<Inspectable>()) return;
+    PruneGroups(*record, tab);
+    auto visuals = SnapshotTabs(*record, tab);
+    auto selected = tab.SelectedItem();
+    // Keyboard shortcuts or native selection can activate a hidden item.
+    // Auto-expand that group rather than leave the active tab invisible.
+    for (auto& group : record->groups) {
+        if (!group.collapsed) continue;
+        if (group.members.empty() || HasMember(group, selected) || visuals.empty())
+            group.collapsed = false;
+        else for (auto const& v : visuals)
+            if (v.groupId == group.id && !CanHide(*record, v)) { group.collapsed = false; break; }
+    }
+    // If the last visible tab was closed during a native selection transition,
+    // fail open instead of leaving only collapsed groups.
+    bool hasVisibleCandidate = false;
+    for (auto const& v : visuals) if (!GroupHidden(*record, v.groupId)) {
+        if (v.container && (v.container.Visibility() == x::Visibility::Visible ||
+            OwnsHidden(*record, v))) { hasVisibleCandidate = true; break; }
+    }
+    if (!hasVisibleCandidate)
+        for (auto& group : record->groups) group.collapsed = false;
+    // Restore old containers first, including recycled/unassigned/closed tabs.
+    auto& hidden = record->hidden;
+    for (auto it = hidden.begin(); it != hidden.end();) {
+        auto item = it->item.get();
+        auto container = it->container.get();
+        bool keep = false;
+        if (item && container) for (auto const& v : visuals)
+            if (v.item == item && v.container == container && GroupHidden(*record, v.groupId) &&
+                item != selected) { keep = true; break; }
+        if (keep) ++it;
+        else { RevealHidden(*it); it = hidden.erase(it); }
+    }
+    for (auto const& v : visuals) {
+        if (!v.container || v.item == selected || !GroupHidden(*record, v.groupId)) continue;
+        if (OwnsHidden(*record, v)) {
+            if (v.container.Visibility() == x::Visibility::Visible &&
+                v.container.ReadLocalValue(x::UIElement::VisibilityProperty()) == x::DependencyProperty::UnsetValue())
+                v.container.Visibility(x::Visibility::Collapsed);
+        } else {
+            hidden.push_back({winrt::make_weak(v.item),winrt::make_weak(v.container)});
+            // Record ownership before setting the property for fail-open cleanup.
+            v.container.Visibility(x::Visibility::Collapsed);
+        }
+    }
+    RefreshAccents(*record, visuals);
+    RefreshChips(record);
+}
+
+void ScheduleVisualRefresh(std::shared_ptr<HeaderRecord> const& record) {
+    if (!GroupsActive() || record->visualPending || !record->header.get()) return;
+    record->visualPending = true;
+    if (!record->queue.TryEnqueue([record]() noexcept {
+        record->visualPending = false;
+        try { ApplyGroupVisuals(record); }
+        catch (...) {
+            ETG_LOG(L"ETG visual: refresh failed, revealing owned tabs 0x%08X", unsigned(winrt::to_hresult()));
+            for (auto& group : record->groups) group.collapsed = false;
+            ClearVisuals(*record);
+            try { RefreshChips(record); } catch (...) {}
+        }
+    })) record->visualPending = false;
 }
 
 Inspectable ContextTarget(c::TabView const& tab, c::MenuFlyout const& menu) {
@@ -825,7 +1143,10 @@ void ScheduleContextRefresh(IXamlDiagnostics* diagnostics, InstanceHandle handle
                 records = g_headers;
             }
             for (auto const& record : records)
-                if (record->queue == queue) RefreshContextMenus(record);
+                if (record->queue == queue) {
+                    RefreshContextMenus(record);
+                    ScheduleVisualRefresh(record);
+                }
         } catch (...) {
             ETG_LOG(L"ETG context: refresh failed 0x%08X", unsigned(winrt::to_hresult()));
         }
@@ -883,8 +1204,46 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
             auto button = x::Markup::XamlReader::Load(kGroupsXaml).as<c::DropDownButton>();
             record->button = winrt::make_weak(button);
             ConnectGroupsMenu(record, button);
-            target.TabStripHeader(button);
+            // Only use the verified native header slot. Limit the chips' width
+            // so the Explorer tab strip still has space, even in small windows.
+            c::StackPanel header;
+            header.Orientation(c::Orientation::Horizontal);
+            header.VerticalAlignment(x::VerticalAlignment::Center);
+            header.Spacing(3);
+            c::ScrollViewer scroll;
+            scroll.MaxWidth(260);
+            scroll.Height(32);
+            scroll.VerticalScrollMode(c::ScrollMode::Disabled);
+            scroll.VerticalScrollBarVisibility(c::ScrollBarVisibility::Disabled);
+            scroll.HorizontalScrollMode(c::ScrollMode::Enabled);
+            scroll.HorizontalScrollBarVisibility(c::ScrollBarVisibility::Hidden);
+            scroll.Visibility(x::Visibility::Collapsed);
+            c::StackPanel chips;
+            chips.Orientation(c::Orientation::Horizontal);
+            chips.VerticalAlignment(x::VerticalAlignment::Center);
+            chips.Spacing(4);
+            scroll.Content(chips);
+            header.Children().Append(button);
+            header.Children().Append(scroll);
+            record->header = winrt::make_weak(header);
+            record->chips = winrt::make_weak(chips);
+            record->chipScroll = winrt::make_weak(scroll);
+            target.TabStripHeader(header);
             ++g_installed;
+            std::weak_ptr<HeaderRecord> weak = record;
+            try {
+                record->selectionToken = target.SelectionChanged([weak](auto const&, auto const&) {
+                    try { if (auto state = weak.lock()) ScheduleVisualRefresh(state); } catch (...) {}
+                });
+                record->selectionRegistered = true;
+                record->itemsToken = target.TabItemsChanged([weak](auto const&, auto const&) {
+                    try { if (auto state = weak.lock()) ScheduleVisualRefresh(state); } catch (...) {}
+                });
+                record->itemsRegistered = true;
+            } catch (...) {
+                ETG_LOG(L"ETG visual: native tab event registration failed 0x%08X", unsigned(winrt::to_hresult()));
+            }
+            ScheduleVisualRefresh(record);
             try { RefreshContextMenus(record); } catch (...) {
                 ETG_LOG(L"ETG context: initial refresh failed 0x%08X", unsigned(winrt::to_hresult()));
             }
@@ -924,9 +1283,17 @@ void RemoveHeaders() noexcept {
                         } catch (...) {}
                         record->openingRegistered = false;
                     }
+                    if (tab && record->selectionRegistered) {
+                        try { tab.SelectionChanged(record->selectionToken); } catch (...) {}
+                    }
+                    if (tab && record->itemsRegistered) {
+                        try { tab.TabItemsChanged(record->itemsToken); } catch (...) {}
+                    }
+                    ClearVisuals(*record);
                     RemoveContextMenus(*record);
                     record->groups.clear();
-                    if (tab && button && tab.TabStripHeader() == button.as<Inspectable>()) {
+                    auto header = record->header.get();
+                    if (tab && header && tab.TabStripHeader() == header.as<Inspectable>()) {
                         tab.ClearValue(c::TabView::TabStripHeaderProperty());
                         ++g_removed;
                     }
@@ -980,6 +1347,18 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
                     static_cast<unsigned long long>(element.Handle),
                     static_cast<unsigned long long>(relation.Parent),
                     GetCurrentThreadId());
+        }
+        // Read-only discovery for the optional future command-bar placement.
+        if (mutation == Add && (std::wcscmp(type, L"Microsoft.UI.Xaml.Controls.CommandBar") == 0 ||
+            (std::wcsstr(type, L"FileExplorerExtensions.") && std::wcsstr(type, L"CommandBar")))) {
+            Inspectable command{nullptr};
+            if (SUCCEEDED(diagnostics->GetIInspectableFromHandle(element.Handle,
+                reinterpret_cast<::IInspectable**>(winrt::put_abi(command)))) && command) {
+                auto framework = command.try_as<x::FrameworkElement>();
+                if (framework)
+                    ETG_LOG(L"ETG commandbar: type=%ls name=%ls thread=%lu", type,
+                        framework.Name().c_str(), GetCurrentThreadId());
+            }
         }
         if (explorerTabView) ScheduleHeader(diagnostics.get(), element.Handle);
         if (mutation == Add && label && std::wcscmp(label, L"TabViewItem") == 0)
@@ -1175,7 +1554,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 3: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 4: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
