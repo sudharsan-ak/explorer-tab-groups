@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 3: create and manage named tab groups
-// @version         0.3.0
+// @version         0.3.1
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -35,6 +35,7 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
