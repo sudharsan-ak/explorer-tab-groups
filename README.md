@@ -4,25 +4,24 @@ A standalone Windhawk mod in development for grouping tabs in Windows 11 File Ex
 
 ## Roadmap
 
-- [x] Confirm native WinUI runtime availability
-- [ ] Detect native WinUI tab controls
+- [x] Confirm WinUI runtime availability
+- [x] Detect native WinUI tab controls
 - [ ] Add a Groups menu within the existing tab strip
 - [ ] Create named, colored groups
 - [ ] Collapse and expand grouped tabs
 - [ ] Save and reopen groups
 - [ ] Verify compatibility with Explorer Tab History
 
-## Stage 1B: Native tab discovery (v0.1.2)
+## Stage 2: Native Groups dropdown (v0.2.0)
 
-Stage 1A confirmed WinUI 3 and the diagnostics export in Microsoft's internal framework module on the test machine.
+Stage 1B passed on the test machine: XAML attachment, visual-tree subscription, and native tab add/remove events.
 
-1. Disable Explorer Tab History, File Explorer Styler (if installed), and exit UWPSpy. Do not run competing XAML diagnostics consumers during this test.
-2. Update the standalone mod in Windhawk with [explorer-tab-groups.wh.cpp](explorer-tab-groups.wh.cpp).
-3. Compile, enable Mod logs, and open Explorer with several tabs.
-4. Verify logs for `attach result=0x00000000`, `subscribe result=0x00000000`, and `ADD TabView` / `ADD TabViewItem`.
-5. Open and close a tab, then test a second Explorer window. Send the log output.
-6. Disable the diagnostic mod and restart Windows Explorer before any retest or upgrade. The test DLL is retained until process exit to avoid unloading while diagnostics callbacks can still reference it.
+1. Disable the prior build and restart Explorer. Keep Explorer Tab History and other XAML diagnostics consumers (UWPSpy, File Explorer Styler) disabled.
+2. Update the standalone mod with [explorer-tab-groups.wh.cpp](explorer-tab-groups.wh.cpp), compile, and enable logging.
+3. Open Explorer. Check for the Groups button to the left of the tabs and click it.
+4. Open a second window and check the dropdown there too.
+5. Disable the mod and check that the dropdown disappears. Restart Explorer before another build.
 
-No UI changes or persistence are implemented. Diagnostics attachment is limited to the first available connection per Explorer process. Windows compilation and runtime validation are pending.
+This is a UI-only preview. The menu has one disabled placeholder, and no tabs are changed or saved. It only uses an unused native header and removes only its own content. Windows compilation and runtime validation of Stage 2 are pending. Restart Explorer if cleanup is incomplete.
 
-The independent [Explorer Tab History](https://github.com/sudharsan-ak/explorer-tab-history) mod remains unchanged.
+[Explorer Tab History](https://github.com/sudharsan-ak/explorer-tab-history) remains unchanged.
