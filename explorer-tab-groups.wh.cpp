@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 5B2: native ordering discovery and contiguous group planning
-// @version         0.5.2
+// @description     Stage 5B3: experimental native contiguous tab ordering
+// @version         0.5.3
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -12,7 +12,7 @@
 
 // ==WindhawkModReadme==
 /*
-# Explorer Tab Groups - Stage 5B2
+# Explorer Tab Groups - Stage 5B3
 
 Experimental in-memory tab grouping. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
@@ -22,9 +22,13 @@ Colored group chips and tab accents reflect window-local membership.
 Click a chip to expand or collapse; tabs are hidden, never closed.
 Right-click a chip for group actions and a selectable list of its native tabs.
 Group headers are placed at the position of their first native member when possible.
-Fallback: Groups dropdown and original header area. Native tab order is not modified.
-Logs proposed contiguous group order and observes native drag order changes.
-No native collection writes are made. Inline block reordering and cross-group drag/drop remain future steps.
+Fallback: Groups dropdown and original header area.
+Adding a tab to a contiguous existing group attempts one native item move, retaining
+its data item identity. The experimental move is limited to the observed Explorer
+source type; unsupported plans retain membership without reordering. No tab close,
+creation, navigation, source replacement, or synthetic drag is requested.
+Windows validation is pending. Test with disposable tabs and History disabled.
+Whole-group native reordering and cross-group drag/drop remain future steps.
 At least one visible tab is preserved. Cross-group tab drops and persistence are not implemented yet.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
@@ -222,6 +226,14 @@ struct HeaderRecord {
     bool nativeOrderProbe = false;
     bool nativeOrderProbeReady = false;
     unsigned nativeDragChanges = 0;
+    // Stage 5B3: one explicit assignment may request one native item move.
+    bool nativeAutoBusy = false;
+    bool nativeAutoDisabled = false;
+    unsigned nativeAutoChanges = 0;
+    uint32_t nativeAutoFrom = 0, nativeAutoTo = 0;
+    bool nativeAutoEventsMatch = false;
+    std::vector<winrt::weak_ref<Inspectable>> nativeAutoExpected;
+    winrt::weak_ref<Inspectable> nativeAutoSelected;
 };
 
 std::mutex g_headersLock;
@@ -272,6 +284,8 @@ bool ItemPresent(c::TabView const& tab, Inspectable const& item) {
 }
 
 void PruneGroups(HeaderRecord& record, c::TabView const& tab) {
+    // During a native move the item is temporarily absent from the source.
+    if (record.nativeAutoBusy) return;
     for (auto& group : record.groups) {
         group.members.erase(std::remove_if(group.members.begin(), group.members.end(),
             [&](auto const& weak) { return !ItemPresent(tab, weak.get()); }), group.members.end());
@@ -929,8 +943,32 @@ std::vector<size_t> PlanContiguousOrder(std::vector<uint64_t> const& memberships
     return result;
 }
 
-void LogContiguousPlan(HeaderRecord& record, std::vector<NativeVisual> const& visuals) {
-    if (!record.pendingOrderGroup) return;
+// Only accept permutations realizable by moving the newly assigned item.
+// An already scattered group may need more moves; do not attempt those in 5B3.
+bool FindSingleAddedMove(std::vector<size_t> const& order, size_t added, size_t& destination) {
+    if (added >= order.size()) return false;
+    auto it = std::find(order.begin(), order.end(), added);
+    if (it == order.end()) return false;
+    destination = static_cast<size_t>(it - order.begin());
+    size_t expected = 0;
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (i == destination) continue;
+        if (expected == added) ++expected;
+        if (expected >= order.size() || order[i] != expected) return false;
+        ++expected;
+    }
+    return true;
+}
+
+struct PendingTabOrder {
+    uint64_t group = 0;
+    size_t added = 0;
+    std::vector<size_t> order;
+    bool changed = false;
+};
+
+PendingTabOrder TakeContiguousPlan(HeaderRecord& record, std::vector<NativeVisual> const& visuals) {
+    if (!record.pendingOrderGroup) return {};
     auto group = record.pendingOrderGroup;
     auto anchor = record.pendingOrderAnchor.get();
     auto added = record.pendingOrderAdded.get();
@@ -952,8 +990,9 @@ void LogContiguousPlan(HeaderRecord& record, std::vector<NativeVisual> const& vi
         output += std::to_wstring(order[i]+1);
         changed |= i != order[i];
     }
-    ETG_LOG(L"ETG order: group=%llu anchor=%u proposed old indices=[%s] changed=%d (read-only)",
+    ETG_LOG(L"ETG order: group=%llu anchor=%u proposed old indices=[%s] changed=%d",
             static_cast<unsigned long long>(group),unsigned(anchorIndex+1),output.c_str(),int(changed));
+    return {group, addedIndex, std::move(order), changed};
 }
 
 void CaptureNativeOrder(HeaderRecord& record, c::TabView const& tab) {
@@ -1428,7 +1467,7 @@ bool EnsureInlineHost(std::shared_ptr<HeaderRecord> const& record, c::TabView co
     });
     record->inlineLayoutRegistered = true;
     ETG_LOG(L"ETG inline: found native TabContainerGrid and TabListView");
-    // Read-only capability check for a later native ordering experiment.
+    // Log the native source capability used by the guarded reorder experiment.
     try {
         auto source = tab.TabItemsSource();
         if (source) {
@@ -1648,17 +1687,207 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
     record->chipSignature = std::move(signature);
 }
 
+// The observed Explorer source exposes IVector<IInspectable>. WinUI's own
+// TabView::UpdateTabIndex uses RemoveAt/InsertAt of the same data item for
+// in-strip reorder (microsoft/microsoft-ui-xaml, controls/dev/TabView/TabView.cpp).
+// Our native-drag diagnostics also showed the same identities and two item
+// events. Explorer's private model is not a public contract, so this is a
+// deliberately narrow, verified, fail-open experiment, not a general vector sort.
+using NativeItemVector = winrt::Windows::Foundation::Collections::IVector<Inspectable>;
+
+bool MatchesNativeOrder(c::TabView const& tab, Inspectable const& source,
+                        NativeItemVector const& items,
+                        std::vector<Inspectable> const& expected) noexcept {
+    try {
+        if (tab.TabItemsSource() != source || items.Size() != expected.size()) return false;
+        for (size_t i = 0; i < expected.size(); ++i)
+            if (items.GetAt(static_cast<uint32_t>(i)) != expected[i]) return false;
+        return true;
+    } catch (...) { return false; }
+}
+
+struct NativeAutoGuard {
+    HeaderRecord& record;
+    NativeAutoGuard(HeaderRecord& state, uint32_t from, uint32_t to) : record(state) {
+        record.nativeAutoBusy = true;
+        record.nativeAutoChanges = 0;
+        record.nativeAutoFrom = from;
+        record.nativeAutoTo = to;
+        record.nativeAutoEventsMatch = true;
+    }
+    ~NativeAutoGuard() { record.nativeAutoBusy = false; }
+};
+
+// Return true if owned visuals were cleared; the caller must refresh from
+// a fresh source/container snapshot, never continue using the old visuals.
+bool TryApplyContiguousOrder(std::shared_ptr<HeaderRecord> const& record,
+        c::TabView const& tab, std::vector<NativeVisual> const& visuals,
+        PendingTabOrder const& plan) {
+    if (!plan.group || !plan.changed) return false;
+    if (record->nativeAutoDisabled || record->nativeAutoBusy || record->nativeOrderProbe ||
+        record->dragGroup || !record->queue.HasThreadAccess() || !GroupsActive() ||
+        !tab.CanReorderTabs() || !record->itemsRegistered ||
+        !record->nativeDragStartRegistered || !record->nativeDragCompleteRegistered) {
+        ETG_LOG(L"ETG auto: unavailable or active drag; membership retained");
+        return false;
+    }
+    size_t destination = 0;
+    if (plan.order.size() != visuals.size() ||
+        !FindSingleAddedMove(plan.order, plan.added, destination) ||
+        destination == plan.added) {
+        ETG_LOG(L"ETG auto: plan needs more than one added-item move; membership retained");
+        return false;
+    }
+    auto source = tab.TabItemsSource();
+    if (!source || winrt::get_class_name(source) !=
+        L"Windows.Foundation.Collections.IObservableVector`1<FileExplorerExtensions.FileExplorerTabItemControlVM>") {
+        ETG_LOG(L"ETG auto: unverified source type; membership retained");
+        return false;
+    }
+    auto items = source.try_as<NativeItemVector>();
+    if (!items) {
+        ETG_LOG(L"ETG auto: source has no writable vector projection; membership retained");
+        return false;
+    }
+    // Capture a strong ref to each existing native data item for this one
+    // synchronous operation; no replacement or title/path-based reconstruction.
+    std::vector<Inspectable> before, expected;
+    before.reserve(visuals.size());
+    expected.reserve(visuals.size());
+    for (auto const& v : visuals) {
+        if (!v.item || std::find(before.begin(), before.end(), v.item) != before.end()) {
+            ETG_LOG(L"ETG auto: invalid or duplicate identity; membership retained");
+            return false;
+        }
+        before.push_back(v.item);
+    }
+    for (auto index : plan.order) expected.push_back(before[index]);
+    auto selected = tab.SelectedItem();
+    if (!selected || std::find(before.begin(), before.end(), selected) == before.end() ||
+        !MatchesNativeOrder(tab,source,items,before)) {
+        ETG_LOG(L"ETG auto: source or selection changed; membership retained");
+        return false;
+    }
+    auto moving = before[plan.added];
+    auto removed = before;
+    removed.erase(removed.begin() + plan.added);
+    auto from = static_cast<uint32_t>(plan.added);
+    auto to = static_cast<uint32_t>(destination);
+    std::vector<winrt::weak_ref<Inspectable>> weakExpected;
+    weakExpected.reserve(expected.size());
+    for (auto const& item : expected) weakExpected.push_back(winrt::make_weak(item));
+    auto weakSelected = winrt::make_weak(selected);
+
+    {
+        NativeAutoGuard guard(*record,from,to);
+        // Release only our own visibility/margin/accent properties before
+        // the native container is recycled; group data and collapse flags survive.
+        ClearVisuals(*record);
+        // Revalidate after UI cleanup, before performing any collection write.
+        if (!GroupsActive() || !MatchesNativeOrder(tab,source,items,before) ||
+            tab.SelectedItem() != selected) {
+            ETG_LOG(L"ETG auto: source or selection changed during cleanup; no write");
+        } else {
+            ETG_LOG(L"ETG auto: moving existing item from=%u to=%u selected=%d",
+                from+1,to+1,int(moving == selected));
+            bool operationError = false;
+            try {
+                items.RemoveAt(from);
+                // Do not insert into a source whose identity/order changed in
+                // an unexpected way while Explorer processed the removal.
+                if (MatchesNativeOrder(tab,source,items,removed)) items.InsertAt(to,moving);
+                else {
+                    operationError = true;
+                    ETG_LOG(L"ETG auto: unexpected intermediate order; insertion skipped");
+                }
+            } catch (...) {
+                operationError = true;
+                ETG_LOG(L"ETG auto: native move threw 0x%08X", unsigned(winrt::to_hresult()));
+            }
+            // If exactly our single removal succeeded but insertion did not,
+            // best-effort recovery uses the SAME item at its original index.
+            // Never remove another item, clear, or replace a collection to recover.
+            if (!MatchesNativeOrder(tab,source,items,expected) &&
+                MatchesNativeOrder(tab,source,items,removed)) {
+                try {
+                    items.InsertAt(from,moving);
+                    ETG_LOG(L"ETG auto: attempted original-position recovery");
+                } catch (...) {
+                    ETG_LOG(L"ETG auto: recovery threw 0x%08X", unsigned(winrt::to_hresult()));
+                }
+            }
+            bool targetMatches = MatchesNativeOrder(tab,source,items,expected);
+            bool originalMatches = MatchesNativeOrder(tab,source,items,before);
+            bool selectionMatches = false;
+            if (targetMatches || originalMatches) {
+                try {
+                    // Selection is by the actual original item, not old index.
+                    if (tab.SelectedItem() != selected) tab.SelectedItem(selected);
+                    selectionMatches = tab.SelectedItem() == selected;
+                } catch (...) {
+                    ETG_LOG(L"ETG auto: selection restoration failed 0x%08X", unsigned(winrt::to_hresult()));
+                }
+            }
+            // Recheck after selection callbacks. Stop all further automatic
+            // writes for this window on any unexpected result.
+            targetMatches = MatchesNativeOrder(tab,source,items,expected);
+            originalMatches = MatchesNativeOrder(tab,source,items,before);
+            record->nativeAutoDisabled = operationError || !targetMatches ||
+                !selectionMatches || record->nativeAutoChanges != 2 || !record->nativeAutoEventsMatch;
+            ETG_LOG(L"ETG auto: source-match=%d original-match=%d selection=%d item-events=%u event-match=%d disabled=%d",
+                int(targetMatches),int(originalMatches),int(selectionMatches),
+                record->nativeAutoChanges,int(record->nativeAutoEventsMatch),int(record->nativeAutoDisabled));
+            if (targetMatches) {
+                record->nativeAutoExpected = std::move(weakExpected);
+                record->nativeAutoSelected = weakSelected;
+            }
+            if (!targetMatches && !originalMatches)
+                ETG_LOG(L"ETG auto: WARNING unexpected native source; automatic moves disabled, inspect tabs");
+        }
+    }
+    ScheduleVisualRefresh(record);
+    return true;
+}
+
+// A queued refresh uses freshly resolved containers after native notifications
+// have settled. This readback is diagnostic only; never force a second reorder.
+void VerifyAutoOrder(HeaderRecord& record, c::TabView const& tab,
+                     std::vector<NativeVisual> const& visuals) {
+    if (record.nativeAutoExpected.empty()) return;
+    auto expected = std::move(record.nativeAutoExpected);
+    record.nativeAutoExpected.clear();
+    auto selected = record.nativeAutoSelected.get();
+    record.nativeAutoSelected = winrt::weak_ref<Inspectable>{};
+    bool matches = expected.size() == visuals.size();
+    if (matches) for (size_t i=0; i<visuals.size(); ++i)
+        if (expected[i].get() != visuals[i].item) { matches = false; break; }
+    const bool selection = selected && tab.SelectedItem() == selected;
+    if (!matches || !selection) record.nativeAutoDisabled = true;
+    ETG_LOG(L"ETG auto: settled source-match=%d selection=%d count=%u disabled=%d",
+        int(matches),int(selection),unsigned(visuals.size()),int(record.nativeAutoDisabled));
+}
+
 void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
-    if (!GroupsActive()) return;
+    if (!GroupsActive() || record->nativeAutoBusy) return;
     auto tab = record->tab.get();
     auto header = record->header.get();
     if (!tab || !header || tab.TabStripHeader() != header.as<Inspectable>()) return;
     PruneGroups(*record, tab);
     auto visuals = SnapshotTabs(*record, tab);
-    try { LogContiguousPlan(*record,visuals); LogNativeOrderAfter(*record,visuals); }
-    catch (...) { ETG_LOG(L"ETG order: read-only probe failed"); }
-    // Explorer owns the actual tab order. Reflect it in each member list
-    // without moving any native tab or mutating TabItemsSource.
+    try {
+        VerifyAutoOrder(*record,tab,visuals);
+        LogNativeOrderAfter(*record,visuals);
+        auto plan = TakeContiguousPlan(*record,visuals);
+        if (TryApplyContiguousOrder(record,tab,visuals,plan)) return;
+    } catch (...) {
+        record->nativeAutoDisabled = true;
+        ETG_LOG(L"ETG auto: ordering check failed; future automatic moves disabled 0x%08X",
+            unsigned(winrt::to_hresult()));
+        // A failure after UI cleanup requires fresh container references.
+        visuals = SnapshotTabs(*record,tab);
+    }
+    // Reflect the actual native order in each member list, including when
+    // the experimental move is not available or was declined.
     if (!visuals.empty()) for (auto& group : record->groups) {
         std::vector<winrt::weak_ref<Inspectable>> ordered;
         for (auto const& visual : visuals) if (visual.groupId == group.id)
@@ -2008,8 +2237,20 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
                     try { if (auto state = weak.lock()) ScheduleVisualRefresh(state); } catch (...) {}
                 });
                 record->selectionRegistered = true;
-                record->itemsToken = target.TabItemsChanged([weak](auto const&, auto const&) {
+                record->itemsToken = target.TabItemsChanged([weak](auto const&, auto const& args) {
                     try { if (auto state = weak.lock()) {
+                        if (state->nativeAutoBusy) {
+                            ++state->nativeAutoChanges;
+                            using Change = winrt::Windows::Foundation::Collections::CollectionChange;
+                            auto change = args.CollectionChange();
+                            auto index = args.Index();
+                            state->nativeAutoEventsMatch &= state->nativeAutoChanges == 1 ?
+                                change == Change::ItemRemoved && index == state->nativeAutoFrom :
+                                state->nativeAutoChanges == 2 &&
+                                change == Change::ItemInserted && index == state->nativeAutoTo;
+                            ETG_LOG(L"ETG auto: item-event kind=%d index=%u",
+                                int(change),index);
+                        }
                         if (state->nativeOrderProbe) ++state->nativeDragChanges;
                         ScheduleVisualRefresh(state);
                     }} catch (...) {}
@@ -2371,7 +2612,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 5B1: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 5B3: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -2408,6 +2649,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 2: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 5B3: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
