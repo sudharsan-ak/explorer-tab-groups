@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 5B3: experimental native contiguous tab ordering
-// @version         0.5.3
+// @description     Stage 5B3: native contiguous ordering and post-move layout repair
+// @version         0.5.4
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -27,7 +27,8 @@ Adding a tab to a contiguous existing group attempts one native item move, retai
 its data item identity. The experimental move is limited to the observed Explorer
 source type; unsupported plans retain membership without reordering. No tab close,
 creation, navigation, source replacement, or synthetic drag is requested.
-Windows validation is pending. Test with disposable tabs and History disabled.
+The first native move passed Windows validation in v0.5.3. This revision
+addresses stale tab widths after the move. Test with disposable tabs and History disabled.
 Whole-group native reordering and cross-group drag/drop remain future steps.
 At least one visible tab is preserved. Cross-group tab drops and persistence are not implemented yet.
 After disabling this test build, restart Explorer before retesting/upgrading.
@@ -51,6 +52,7 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Data.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
@@ -181,6 +183,12 @@ struct OwnedMargin {
     x::Thickness original{}, applied{};
 };
 
+struct NativeLayoutMetrics {
+    double viewWidth = 0;
+    double meanTabWidth = 0;
+    unsigned visibleCount = 0;
+};
+
 struct HeaderRecord {
     winrt::weak_ref<c::TabView> tab;
     winrt::weak_ref<c::DropDownButton> button;
@@ -234,6 +242,10 @@ struct HeaderRecord {
     bool nativeAutoEventsMatch = false;
     std::vector<winrt::weak_ref<Inspectable>> nativeAutoExpected;
     winrt::weak_ref<Inspectable> nativeAutoSelected;
+    // One layout repair after an explicit automatic move, not on every layout event.
+    NativeLayoutMetrics nativeLayoutBefore;
+    uint64_t nativeLayoutGeneration = 0;
+    bool nativeLayoutPending = false;
 };
 
 std::mutex g_headersLock;
@@ -1061,8 +1073,7 @@ void RevealHidden(HiddenTab const& entry) {
 
 void RemoveInlineHost(HeaderRecord& record) noexcept;
 
-void ClearVisuals(HeaderRecord& record) noexcept {
-    RemoveInlineHost(record);
+void ClearOwnedTabVisuals(HeaderRecord& record) noexcept {
     for (auto const& entry : record.hidden) {
         try { RevealHidden(entry); } catch (...) {}
     }
@@ -1079,6 +1090,11 @@ void ClearVisuals(HeaderRecord& record) noexcept {
     }
     record.accents.clear();
     record.chipSignature.clear();
+}
+
+void ClearVisuals(HeaderRecord& record) noexcept {
+    RemoveInlineHost(record);
+    ClearOwnedTabVisuals(record);
 }
 
 bool GroupHidden(HeaderRecord& record, uint64_t id) {
@@ -1330,6 +1346,24 @@ void RestoreInlineMargins(HeaderRecord& record) noexcept {
     record.inlineMargins.clear();
 }
 
+// The removal/insertion callbacks can recalculate native tab widths. Leave
+// the header/overlay parented and its fallback scroll in its current state
+// during that operation; moving the chips back to the left would temporarily
+// change the native space available for tabs. Only release owned per-tab
+// properties that could otherwise survive native container recycling.
+void PrepareForNativeMove(HeaderRecord& record) noexcept {
+    const bool wasBusy = record.inlineBusy;
+    record.inlineBusy = true;
+    RestoreInlineMargins(record);
+    record.inlineSlots.clear();
+    try {
+        if (auto canvas = record.inlineCanvas.get())
+            for (auto const& child : canvas.Children()) child.Visibility(x::Visibility::Collapsed);
+    } catch (...) {}
+    ClearOwnedTabVisuals(record);
+    record.inlineBusy = wasBusy;
+}
+
 void ResetInlinePlacement(HeaderRecord& record) noexcept {
     const bool wasBusy = record.inlineBusy;
     record.inlineBusy = true;
@@ -1393,7 +1427,7 @@ x::FrameworkElement FindNamedVisual(x::DependencyObject const& parent, wchar_t c
 }
 
 void PositionInlineChips(HeaderRecord& record) {
-    if (!GroupsActive() || record.inlineBusy || record.inlineUnavailable || record.inlineSlots.empty()) return;
+    if (!GroupsActive() || record.nativeAutoBusy || record.inlineBusy || record.inlineUnavailable || record.inlineSlots.empty()) return;
     auto host = record.inlineHost.get();
     auto list = record.inlineList.get();
     auto canvas = record.inlineCanvas.get();
@@ -1706,6 +1740,34 @@ bool MatchesNativeOrder(c::TabView const& tab, Inspectable const& source,
     } catch (...) { return false; }
 }
 
+NativeLayoutMetrics MeasureNativeLayout(c::TabView const& tab,
+                                       std::vector<NativeVisual> const& visuals) {
+    NativeLayoutMetrics metrics;
+    metrics.viewWidth = tab.ActualWidth();
+    for (auto const& v : visuals) {
+        if (v.container && v.container.Visibility() == x::Visibility::Visible &&
+            v.container.ActualWidth() > 0) {
+            metrics.meanTabWidth += v.container.ActualWidth();
+            ++metrics.visibleCount;
+        }
+    }
+    if (metrics.visibleCount) metrics.meanTabWidth /= metrics.visibleCount;
+    return metrics;
+}
+
+// Do not force a width calculation for a resize, a change in the visible
+// tab count, small normal changes in spacing, or unrealized tab containers.
+bool NeedsNativeWidthRefresh(NativeLayoutMetrics const& before,
+                             NativeLayoutMetrics const& after) {
+    return before.visibleCount > 0 && before.visibleCount == after.visibleCount &&
+        std::isfinite(before.viewWidth) && std::isfinite(after.viewWidth) &&
+        std::isfinite(before.meanTabWidth) && std::isfinite(after.meanTabWidth) &&
+        before.viewWidth > 0 && after.viewWidth > 0 &&
+        std::abs(before.viewWidth - after.viewWidth) <= 2.0 &&
+        after.meanTabWidth > 0 && before.meanTabWidth - after.meanTabWidth > 20.0 &&
+        after.meanTabWidth < before.meanTabWidth * 0.88;
+}
+
 struct NativeAutoGuard {
     HeaderRecord& record;
     NativeAutoGuard(HeaderRecord& state, uint32_t from, uint32_t to) : record(state) {
@@ -1780,9 +1842,12 @@ bool TryApplyContiguousOrder(std::shared_ptr<HeaderRecord> const& record,
 
     {
         NativeAutoGuard guard(*record,from,to);
-        // Release only our own visibility/margin/accent properties before
-        // the native container is recycled; group data and collapse flags survive.
-        ClearVisuals(*record);
+        // Keep the native header width stable during the two item notifications.
+        // Group data and collapse flags survive; only owned per-tab visuals reset.
+        record->nativeLayoutBefore = MeasureNativeLayout(tab,visuals);
+        ++record->nativeLayoutGeneration;
+        record->nativeLayoutPending = true;
+        PrepareForNativeMove(*record);
         // Revalidate after UI cleanup, before performing any collection write.
         if (!GroupsActive() || !MatchesNativeOrder(tab,source,items,before) ||
             tab.SelectedItem() != selected) {
@@ -1867,6 +1932,94 @@ void VerifyAutoOrder(HeaderRecord& record, c::TabView const& tab,
         int(matches),int(selection),unsigned(visuals.size()),int(record.nativeAutoDisabled));
 }
 
+// Native TabView has a width-mode change callback that recalculates all
+// tab widths. Use it only for a measured, large equal-width regression, after
+// the final header layout has settled. Never replace a binding or unfamiliar
+// local value, and restore exactly the previous dependency-property value.
+bool RefreshNativeEqualWidths(c::TabView const& tab) noexcept {
+    using Mode = c::TabViewWidthMode;
+    try {
+        if (tab.TabWidthMode() != Mode::Equal) return false;
+        auto property = c::TabView::TabWidthModeProperty();
+        auto local = tab.ReadLocalValue(property);
+        const bool unset = local == x::DependencyProperty::UnsetValue();
+        if (tab.GetBindingExpression(property) ||
+            (!unset && winrt::unbox_value_or<Mode>(local,Mode::Compact) != Mode::Equal)) {
+            ETG_LOG(L"ETG layout: width mode bound or unfamiliar; skipped native width refresh");
+            return false;
+        }
+        bool temporarySet = false;
+        try {
+            tab.TabWidthMode(Mode::SizeToContent);
+            temporarySet = true;
+        } catch (...) {
+            ETG_LOG(L"ETG layout: temporary width mode failed 0x%08X",unsigned(winrt::to_hresult()));
+        }
+        // Even if the setter threw after applying the value, restore it.
+        // If a different owner changed the mode while the callback ran, do
+        // not overwrite that owner's value.
+        try {
+            if (tab.TabWidthMode() == Mode::SizeToContent && !tab.GetBindingExpression(property)) {
+                if (unset) tab.ClearValue(property);
+                else tab.SetValue(property,local);
+            }
+            auto restoredLocal = tab.ReadLocalValue(property);
+            const bool restored = tab.TabWidthMode() == Mode::Equal &&
+                (unset ? restoredLocal == x::DependencyProperty::UnsetValue() :
+                 winrt::unbox_value_or<Mode>(restoredLocal,Mode::Compact) == Mode::Equal);
+            ETG_LOG(L"ETG layout: width mode refreshed=%d restored=%d",
+                int(temporarySet),int(restored));
+            return temporarySet && restored;
+        } catch (...) {
+            ETG_LOG(L"ETG layout: width mode restoration failed 0x%08X",unsigned(winrt::to_hresult()));
+        }
+    } catch (...) {
+        ETG_LOG(L"ETG layout: native width refresh unavailable 0x%08X",unsigned(winrt::to_hresult()));
+    }
+    return false;
+}
+
+void QueuePostMoveLayout(std::shared_ptr<HeaderRecord> const& record) {
+    if (!record->nativeLayoutPending || !GroupsActive()) return;
+    record->nativeLayoutPending = false;
+    auto before = record->nativeLayoutBefore;
+    auto generation = record->nativeLayoutGeneration;
+    std::weak_ptr<HeaderRecord> weak = record;
+    record->queue.TryEnqueue(d::DispatcherQueuePriority::Low,[weak,before,generation]() noexcept {
+        try {
+            auto state = weak.lock();
+            if (!GroupsActive() || !state || state->nativeAutoBusy || state->nativeOrderProbe ||
+                state->dragGroup || state->nativeLayoutGeneration != generation) return;
+            auto tab = state->tab.get();
+            auto header = state->header.get();
+            if (!tab || !header || tab.TabStripHeader() != header.as<Inspectable>()) return;
+            // Run once, after the normal queued visual pass reinstalled the
+            // inline margins and accent overlays on the fresh containers.
+            auto reflow = [&]() {
+                if (auto list = state->inlineList.get()) list.InvalidateMeasure();
+                if (auto host = state->inlineHost.get()) host.InvalidateMeasure();
+                tab.InvalidateMeasure();
+                tab.UpdateLayout();
+            };
+            reflow();
+            auto settled = MeasureNativeLayout(tab,SnapshotTabs(*state,tab));
+            bool refreshed = false;
+            if (NeedsNativeWidthRefresh(before,settled)) {
+                refreshed = RefreshNativeEqualWidths(tab);
+                if (refreshed) reflow();
+            }
+            auto after = MeasureNativeLayout(tab,SnapshotTabs(*state,tab));
+            ETG_LOG(L"ETG layout: before=%.1f settled=%.1f after=%.1f count=%u refreshed=%d",
+                before.meanTabWidth,settled.meanTabWidth,after.meanTabWidth,after.visibleCount,int(refreshed));
+            // Some moved containers are not fully realized until layout.
+            // Recheck the accent and chip on the next regular visual pass.
+            ScheduleVisualRefresh(state);
+        } catch (...) {
+            ETG_LOG(L"ETG layout: post-move repair failed 0x%08X",unsigned(winrt::to_hresult()));
+        }
+    });
+}
+
 void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     if (!GroupsActive() || record->nativeAutoBusy) return;
     auto tab = record->tab.get();
@@ -1949,6 +2102,7 @@ void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     RefreshAccents(*record, visuals);
     RefreshChips(record);
     RefreshInlinePlacement(record,tab,visuals);
+    QueuePostMoveLayout(record);
 }
 
 void ScheduleVisualRefresh(std::shared_ptr<HeaderRecord> const& record) {
