@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 5C: native group and tab drag-and-drop
-// @version         0.6.1
+// @version         0.6.2
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -36,6 +36,9 @@ Cross-window drags remain Explorer-owned; persistence is not implemented.
 Equal-width tabs reserve space for the inline group headers where the native
 template allows it. When the native tab strip scrolls, arrow buttons in the
 Groups header allow horizontal navigation; the Groups menu remains available.
+Limit the native tab viewport as well as individual tab widths, reserving the
+native add-tab column and a conservative caption-button gutter. Excess tabs
+scroll instead of pushing the add-tab button into the window controls.
 At least one visible tab is preserved. Stage 5C Windows validation is pending.
 Test with disposable tabs and History disabled.
 After disabling this test build, restart Explorer before retesting/upgrading.
@@ -195,6 +198,19 @@ struct OwnedTabWidth {
     double original = 0, applied = 0;
 };
 
+// A column can already have a native numeric MaxWidth. Retain the last
+// observed native value and restore it only if our exact cap still owns it.
+struct OwnedColumnLimit {
+    winrt::weak_ref<c::ColumnDefinition> column;
+    Inspectable previous{nullptr};
+    double nativeMax = 0, applied = 0;
+};
+
+struct OwnedListLimit {
+    winrt::weak_ref<x::FrameworkElement> list;
+    double original = 0, applied = 0;
+};
+
 struct NativeLayoutMetrics {
     double viewWidth = 0;
     double meanTabWidth = 0;
@@ -235,6 +251,11 @@ struct HeaderRecord {
     std::vector<InlineSlot> inlineSlots;
     std::vector<OwnedMargin> inlineMargins;
     std::vector<OwnedTabWidth> inlineWidths;
+    OwnedColumnLimit columnLimit;
+    OwnedListLimit listLimit;
+    bool viewportUnavailable = false;
+    bool viewportTemplateLogged = false;
+    double safeViewportWidth = 0;
     winrt::weak_ref<c::ScrollViewer> inlineScroll;
     winrt::weak_ref<c::Button> scrollBack, scrollForward;
     winrt::event_token scrollViewToken{};
@@ -1592,6 +1613,50 @@ void RestoreInlineWidths(HeaderRecord& record) noexcept {
     record.inlineWidths.clear();
 }
 
+bool IsNumericLocal(Inspectable const& local, double current) {
+    return local && local != x::DependencyProperty::UnsetValue() &&
+        winrt::unbox_value_or<double>(local,NAN) == current;
+}
+
+bool OwnsColumnLimit(OwnedColumnLimit const& entry, c::ColumnDefinition const& column) {
+    return column && entry.column.get() == column && column.MaxWidth() == entry.applied &&
+        IsNumericLocal(column.ReadLocalValue(c::ColumnDefinition::MaxWidthProperty()),entry.applied);
+}
+
+void RestoreColumnLimit(HeaderRecord& record) noexcept {
+    try {
+        auto& entry = record.columnLimit;
+        auto column = entry.column.get();
+        if (OwnsColumnLimit(entry,column)) {
+            auto property = c::ColumnDefinition::MaxWidthProperty();
+            if (entry.previous == x::DependencyProperty::UnsetValue()) column.ClearValue(property);
+            else if (entry.previous) column.SetValue(property,entry.previous);
+        }
+    } catch (...) {}
+    record.columnLimit = {};
+}
+
+bool OwnsListLimit(OwnedListLimit const& entry, x::FrameworkElement const& list) {
+    auto property = x::FrameworkElement::MaxWidthProperty();
+    return list && entry.list.get() == list && list.MaxWidth() == entry.applied &&
+        !list.GetBindingExpression(property) && IsNumericLocal(list.ReadLocalValue(property),entry.applied);
+}
+
+void RestoreListLimit(HeaderRecord& record) noexcept {
+    try {
+        auto list = record.listLimit.list.get();
+        if (OwnsListLimit(record.listLimit,list))
+            list.ClearValue(x::FrameworkElement::MaxWidthProperty());
+    } catch (...) {}
+    record.listLimit = {};
+}
+
+void RestoreViewportLimits(HeaderRecord& record) noexcept {
+    RestoreListLimit(record);
+    RestoreColumnLimit(record);
+    record.safeViewportWidth = 0;
+}
+
 void HideInlineNavigation(HeaderRecord& record) noexcept {
     try {
         if (auto back = record.scrollBack.get()) back.Visibility(x::Visibility::Collapsed);
@@ -1650,6 +1715,9 @@ void ResetInlinePlacement(HeaderRecord& record) noexcept {
 
 void RemoveInlineHost(HeaderRecord& record) noexcept {
     ResetInlinePlacement(record);
+    RestoreViewportLimits(record);
+    record.viewportUnavailable = false;
+    record.viewportTemplateLogged = false;
     try {
         auto tab = record.tab.get();
         if (tab && record.inlineLayoutRegistered) tab.LayoutUpdated(record.inlineLayoutToken);
@@ -1692,6 +1760,139 @@ x::FrameworkElement FindNamedVisual(x::DependencyObject const& parent, wchar_t c
     return nullptr;
 }
 
+// Coordinates and widths are in XAML DIPs, not physical screen pixels.
+constexpr double kCaptionGutter = 156.0;
+
+double PlanSafeViewport(double rootWidth, double listLeft, double addWidth,
+                        double nativeCapacity, double captionGutter) {
+    if (!std::isfinite(rootWidth) || !std::isfinite(listLeft) || !std::isfinite(addWidth) ||
+        std::isnan(nativeCapacity) || !std::isfinite(captionGutter) ||
+        rootWidth <= 0 || listLeft < 0 || addWidth <= 0 || nativeCapacity <= 0 ||
+        captionGutter < 0 || listLeft >= rootWidth) return 0;
+    // The right edge of the native + column must be before the caption
+    // gutter. The viewport may be tiny in a narrow window, but never grows
+    // to accommodate excess tabs: the native ScrollViewer handles those.
+    return (std::max)(1.0,std::floor((std::min)(nativeCapacity,
+        rootWidth-listLeft-addWidth-captionGutter)));
+}
+
+void RefreshViewportLimit(HeaderRecord& record) noexcept {
+    if (record.inlineBusy || record.inlineUnavailable || record.viewportUnavailable ||
+        record.nativeAutoBusy || record.groupBatchBusy || record.nativeOrderProbe || record.dragGroup) return;
+    try {
+        auto host = record.inlineHost.get();
+        auto list = record.inlineList.get();
+        auto tab = record.tab.get();
+        if (!host || !list || !tab || record.groups.empty()) {
+            RestoreViewportLimits(record);
+            return;
+        }
+        // This template is the one already discovered by the inline code.
+        // Check that the list and real add button occupy adjacent grid columns.
+        auto columns = host.ColumnDefinitions();
+        auto index = c::Grid::GetColumn(list);
+        if (index < 0 || static_cast<uint32_t>(index+1) >= columns.Size() ||
+            c::Grid::GetColumnSpan(list) != 1 ||
+            x::Media::VisualTreeHelper::GetParent(list) != host.as<x::DependencyObject>()) {
+            RestoreViewportLimits(record);
+            return;
+        }
+        auto add = FindNamedVisual(host,L"AddButton",8);
+        if (!add || add.Visibility() != x::Visibility::Visible) {
+            if (!add && !record.viewportTemplateLogged) {
+                record.viewportTemplateLogged = true;
+                ETG_LOG(L"ETG viewport: native AddButton not found; retaining previous layout");
+            }
+            RestoreViewportLimits(record);
+            return;
+        }
+        auto branch = add.as<x::DependencyObject>();
+        for (int i=0;i<5 && branch;++i) {
+            auto parent = x::Media::VisualTreeHelper::GetParent(branch);
+            if (parent == host.as<x::DependencyObject>()) break;
+            branch = parent;
+        }
+        auto addColumn = branch.try_as<x::FrameworkElement>();
+        if (!addColumn || x::Media::VisualTreeHelper::GetParent(addColumn) != host.as<x::DependencyObject>() ||
+            c::Grid::GetColumn(addColumn) != index+1) {
+            RestoreViewportLimits(record);
+            return;
+        }
+        auto root = list.XamlRoot();
+        if (!root || !root.Content() || root.Size().Width <= 0) return;
+        const double rootWidth = root.Size().Width;
+        const double listLeft = list.TransformToVisual(root.Content()).TransformPoint({0,0}).X;
+        const double addWidth = columns.GetAt(static_cast<uint32_t>(index+1)).ActualWidth();
+        if (addWidth <= 0 || listLeft < 0) return; // unsettled layout
+        auto column = columns.GetAt(static_cast<uint32_t>(index));
+        auto& entry = record.columnLimit;
+        if (auto old = entry.column.get()) if (old != column) RestoreColumnLimit(record);
+        // Native TabView can recompute its column limit on resize/item
+        // changes. If it overwrote our exact value, adopt the fresh native
+        // numeric value as baseline, never restore a stale one.
+        bool ownColumn = OwnsColumnLimit(entry,column);
+        if (!ownColumn) entry = {};
+        const auto nativeMax = ownColumn ? entry.nativeMax : column.MaxWidth();
+        if (std::isnan(nativeMax) || nativeMax <= 0) {
+            RestoreViewportLimits(record);
+            return;
+        }
+        const auto cap = PlanSafeViewport(rootWidth,listLeft,addWidth,nativeMax,kCaptionGutter);
+        if (cap <= 0) return;
+        const bool changed = std::abs(record.safeViewportWidth-cap) >= 1;
+        record.safeViewportWidth = cap;
+        // The native grid's numeric MaxWidth is what keeps its add button
+        // next to the actual tab viewport, even for a pixel-sized column.
+        // Never replace a binding or a non-numeric local value.
+        auto columnProperty = c::ColumnDefinition::MaxWidthProperty();
+        if (cap < nativeMax-0.5 && column.MinWidth() <= cap) {
+            if (!ownColumn) {
+                auto local = column.ReadLocalValue(columnProperty);
+                if (local == x::DependencyProperty::UnsetValue() || IsNumericLocal(local,nativeMax)) {
+                    entry = {winrt::make_weak(column),local,nativeMax,cap};
+                    column.MaxWidth(cap);
+                }
+            } else if (entry.applied != cap) {
+                entry.applied = cap;
+                column.MaxWidth(cap);
+            }
+        } else if (ownColumn) {
+            RestoreColumnLimit(record);
+        }
+        // Also bound the measured ListView itself. This is a second
+        // independent guard for Auto columns and is only installed over
+        // an unset/unbound local property (the native scroll modes remain).
+        auto& item = record.listLimit;
+        if (auto old = item.list.get()) if (old != list) RestoreListLimit(record);
+        auto property = x::FrameworkElement::MaxWidthProperty();
+        const bool ownList = OwnsListLimit(item,list);
+        if (!ownList) item = {};
+        const auto original = ownList ? item.original : list.MaxWidth();
+        if (original > cap+0.5 && list.MinWidth() <= cap) {
+            if (!ownList) {
+                if (list.ReadLocalValue(property) == x::DependencyProperty::UnsetValue() &&
+                    !list.GetBindingExpression(property)) {
+                    item = {winrt::make_weak(list),original,cap};
+                    list.MaxWidth(cap);
+                }
+            } else if (item.applied != cap) {
+                item.applied = cap;
+                list.MaxWidth(cap);
+            }
+        } else if (ownList) {
+            RestoreListLimit(record);
+        }
+        if (changed)
+            ETG_LOG(L"ETG viewport: root=%.1f left=%.1f add=%.1f native=%.1f safe=%.1f column=%d list=%d",
+                rootWidth,listLeft,addWidth,nativeMax,cap,
+                int(OwnsColumnLimit(entry,column)),int(OwnsListLimit(item,list)));
+    } catch (...) {
+        RestoreViewportLimits(record);
+        record.viewportUnavailable = true;
+        ETG_LOG(L"ETG viewport: limit unavailable 0x%08X",unsigned(winrt::to_hresult()));
+    }
+}
+
 // Work from the native TabColumn's maximum budget, not its current
 // Auto-sized ActualWidth: using the latter would repeatedly shrink the tabs.
 // Width() is Explorer's requested equal width, independent of our MaxWidth.
@@ -1723,6 +1924,7 @@ void RefreshInlineWidths(HeaderRecord& record) noexcept {
             return;
         }
         auto capacity = columns.GetAt(static_cast<uint32_t>(index)).MaxWidth();
+        if (record.safeViewportWidth > 0) capacity = (std::min)(capacity,record.safeViewportWidth);
         // Require a real finite budget from Explorer's native layout.
         if (!std::isfinite(capacity) || capacity <= 0 || tab.ActualWidth() <= 0 ||
             capacity > tab.ActualWidth()+24) {
@@ -1803,7 +2005,7 @@ void UpdateInlineNavigation(HeaderRecord& record) noexcept {
         auto viewer = record.inlineScroll.get();
         auto back = record.scrollBack.get();
         auto next = record.scrollForward.get();
-        if (!viewer || !back || !next || record.inlineSlots.empty()) {
+        if (!viewer || !back || !next || record.groups.empty()) {
             HideInlineNavigation(record);
             return;
         }
@@ -1826,7 +2028,8 @@ void UpdateInlineNavigation(HeaderRecord& record) noexcept {
 }
 
 void PositionInlineChips(HeaderRecord& record) {
-    if (!GroupsActive() || record.nativeAutoBusy || record.inlineBusy || record.inlineUnavailable || record.inlineSlots.empty()) return;
+    if (!GroupsActive() || record.nativeAutoBusy || record.inlineBusy || record.inlineUnavailable) return;
+    if (record.inlineSlots.empty()) { UpdateInlineNavigation(record); return; }
     auto host = record.inlineHost.get();
     auto list = record.inlineList.get();
     auto canvas = record.inlineCanvas.get();
@@ -1944,6 +2147,7 @@ bool EnsureInlineHost(std::shared_ptr<HeaderRecord> const& record, c::TabView co
                 if (!GroupsActive() || state->inlineBusy || state->nativeAutoBusy ||
                     state->groupBatchBusy || state->nativeOrderProbe || state->dragGroup) return;
                 ConnectInlineScroll(state);
+                RefreshViewportLimit(*state);
                 RefreshInlineWidths(*state);
                 PositionInlineChips(*state);
             }
@@ -2047,9 +2251,9 @@ void RefreshInlinePlacement(std::shared_ptr<HeaderRecord> const& record,
         }
         if (same) {
             ConnectInlineScroll(record);
+            RefreshViewportLimit(*record);
             RefreshInlineWidths(*record);
             PositionInlineChips(*record);
-            if (record->inlineSlots.empty()) HideInlineNavigation(*record);
             return;
         }
 
@@ -2100,8 +2304,9 @@ void RefreshInlinePlacement(std::shared_ptr<HeaderRecord> const& record,
         scroll.Visibility(chips.Children().Size() ? x::Visibility::Visible : x::Visibility::Collapsed);
         record->inlineBusy = false;
         ConnectInlineScroll(record);
+        RefreshViewportLimit(*record);
         RefreshInlineWidths(*record);
-        if (record->inlineSlots.empty()) HideInlineNavigation(*record);
+        UpdateInlineNavigation(*record);
         ETG_LOG(L"ETG inline: anchored %u group headers",unsigned(record->inlineSlots.size()));
         // LayoutUpdated will place the chips after the reserved space is measured.
     } catch (...) {
@@ -3381,7 +3586,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 5C v0.6.1: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 5C v0.6.2: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -3418,6 +3623,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 5C v0.6.1: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 5C v0.6.2: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
