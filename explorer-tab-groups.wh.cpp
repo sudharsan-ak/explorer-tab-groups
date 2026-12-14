@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 5B3: native contiguous ordering and post-move layout repair
-// @version         0.5.4
+// @description     Stage 5C: native group and tab drag-and-drop
+// @version         0.6.0
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -12,7 +12,7 @@
 
 // ==WindhawkModReadme==
 /*
-# Explorer Tab Groups - Stage 5B3
+# Explorer Tab Groups - Stage 5C
 
 Experimental in-memory tab grouping. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
@@ -27,10 +27,14 @@ Adding a tab to a contiguous existing group attempts one native item move, retai
 its data item identity. The experimental move is limited to the observed Explorer
 source type; unsupported plans retain membership without reordering. No tab close,
 creation, navigation, source replacement, or synthetic drag is requested.
-The first native move passed Windows validation in v0.5.3. This revision
-addresses stale tab widths after the move. Test with disposable tabs and History disabled.
-Whole-group native reordering and cross-group drag/drop remain future steps.
-At least one visible tab is preserved. Cross-group tab drops and persistence are not implemented yet.
+Drag a group's dedicated grip to either side of another tab or group to move
+its existing native items as a block, with its collapsed state retained.
+Dragging a native tab within the same window adopts the group of the member
+it crosses at the drop position, or leaves a group when crossing an ungrouped tab.
+An unchanged or ambiguous native drop leaves membership unchanged.
+Cross-window drags remain Explorer-owned; persistence is not implemented.
+At least one visible tab is preserved. Stage 5C Windows validation is pending.
+Test with disposable tabs and History disabled.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
 // ==/WindhawkModReadme==
@@ -230,11 +234,20 @@ struct HeaderRecord {
     uint64_t pendingOrderGroup = 0;
     winrt::weak_ref<Inspectable> pendingOrderAnchor;
     winrt::weak_ref<Inspectable> pendingOrderAdded;
+    // Whole-group pointer drags queue a verified source snapshot and insertion boundary.
+    uint64_t pendingBlockGroup = 0;
+    size_t pendingBlockBoundary = 0;
+    std::vector<winrt::weak_ref<Inspectable>> pendingBlockBefore;
+    bool groupBatchBusy = false;
     std::vector<winrt::weak_ref<Inspectable>> nativeDragBefore;
+    std::vector<uint64_t> nativeDragMemberships;
+    winrt::weak_ref<Inspectable> nativeDraggedItem;
+    bool nativeDragAccepted = false;
+    bool nativeDragLeftWindow = false;
     bool nativeOrderProbe = false;
     bool nativeOrderProbeReady = false;
     unsigned nativeDragChanges = 0;
-    // Stage 5B3: one explicit assignment may request one native item move.
+    // Each existing native item move is verified individually, including in group batches.
     bool nativeAutoBusy = false;
     bool nativeAutoDisabled = false;
     unsigned nativeAutoChanges = 0;
@@ -297,7 +310,7 @@ bool ItemPresent(c::TabView const& tab, Inspectable const& item) {
 
 void PruneGroups(HeaderRecord& record, c::TabView const& tab) {
     // During a native move the item is temporarily absent from the source.
-    if (record.nativeAutoBusy) return;
+    if (record.nativeAutoBusy || record.groupBatchBusy || record.nativeOrderProbe) return;
     for (auto& group : record.groups) {
         group.members.erase(std::remove_if(group.members.begin(), group.members.end(),
             [&](auto const& weak) { return !ItemPresent(tab, weak.get()); }), group.members.end());
@@ -316,17 +329,20 @@ void Unassign(HeaderRecord& record, Inspectable const& item) {
             [&](auto const& weak) { return weak.get() == item; }), group.members.end());
 }
 
-bool Assign(HeaderRecord& record, uint64_t id, Inspectable const& item) {
+bool Assign(HeaderRecord& record, uint64_t id, Inspectable const& item, bool arrange = true) {
     auto group = FindGroup(record, id);
     if (!group || !item) return false;
     if (HasMember(*group, item)) return true;
     // Create the weak reference before touching existing membership.
     auto weak = winrt::make_weak(item);
     if (!weak.get()) return false;
-    // Preserve the original group's first member as its insertion anchor.
-    record.pendingOrderGroup = id;
-    record.pendingOrderAnchor = group->members.empty() ? weak : group->members.front();
-    record.pendingOrderAdded = weak;
+    // A context-menu assignment appends to the existing group. A native drag
+    // has already placed the data item in its intended slot; keep that order.
+    if (arrange) {
+        record.pendingOrderGroup = id;
+        record.pendingOrderAnchor = group->members.empty() ? weak : group->members.front();
+        record.pendingOrderAdded = weak;
+    }
     group->members.push_back(weak);
     for (auto& other : record.groups) if (other.id != id) {
         other.members.erase(std::remove_if(other.members.begin(), other.members.end(),
@@ -972,6 +988,82 @@ bool FindSingleAddedMove(std::vector<size_t> const& order, size_t added, size_t&
     return true;
 }
 
+struct NativeMove {
+    size_t from, to;
+};
+
+std::vector<size_t> IdentityOrder(size_t size) {
+    std::vector<size_t> order;
+    order.reserve(size);
+    for (size_t i=0;i<size;++i) order.push_back(i);
+    return order;
+}
+
+bool ApplyIndexMove(std::vector<size_t>& order, NativeMove move) {
+    if (move.from >= order.size() || move.to >= order.size() || move.from == move.to) return false;
+    auto item = order[move.from];
+    order.erase(order.begin()+move.from);
+    order.insert(order.begin()+move.to,item);
+    return true;
+}
+
+struct BlockOrderPlan {
+    bool valid = false;
+    std::vector<NativeMove> moves;
+    std::vector<size_t> order;
+};
+
+// Insertion boundary is measured in the ORIGINAL order, between items.
+// Always move the source members alone. Preserve their internal order and
+// the relative order of every other tab, including hidden group members.
+BlockOrderPlan PlanGroupBlockOrder(std::vector<uint64_t> const& memberships,
+                                   uint64_t group, size_t boundary) {
+    BlockOrderPlan plan;
+    const auto n = memberships.size();
+    if (!group || boundary > n) return plan;
+    size_t first=n,last=n,count=0;
+    for (size_t i=0;i<n;++i) if (memberships[i] == group) {
+        if (!count) first=i;
+        last=i;
+        ++count;
+    }
+    if (!count || last-first+1 != count) return plan; // no split source block
+    if (boundary > 0 && boundary < n && memberships[boundary] &&
+        memberships[boundary] == memberships[boundary-1] &&
+        memberships[boundary] != group) return plan; // no split target block
+    plan.valid = true;
+    plan.order = IdentityOrder(n);
+    if (boundary >= first && boundary <= last+1) return plan;
+    if (boundary < first) {
+        for (size_t i=0;i<count;++i) plan.moves.push_back({first+i,boundary+i});
+    } else {
+        for (size_t i=count;i>0;--i) plan.moves.push_back({first+i-1,boundary-count+i-1});
+    }
+    for (auto move : plan.moves)
+        if (!ApplyIndexMove(plan.order,move)) return {};
+    return plan;
+}
+
+struct TabDropDecision {
+    bool valid = false;
+    uint64_t group = 0;
+};
+
+// Native Explorer has already moved the dragged item. Confirm that the
+// final order is a single-item permutation, then use the member crossed at
+// the drop position: rightward => previous tab, leftward => next tab. This
+// covers single-member groups, adjoining groups and group-edge reorders.
+// On a true no-op/cancel or non-single-item reorder do not change membership.
+TabDropDecision PlanNativeTabDrop(std::vector<uint64_t> const& memberships,
+                                  std::vector<size_t> const& order,size_t dragged) {
+    if (order.size() != memberships.size()) return {};
+    size_t destination=0;
+    if (!FindSingleAddedMove(order,dragged,destination) || destination == dragged) return {};
+    size_t crossed = destination > dragged ? destination-1 : destination+1;
+    if (crossed >= order.size()) return {};
+    return {true,memberships[order[crossed]]};
+}
+
 struct PendingTabOrder {
     uint64_t group = 0;
     size_t added = 0;
@@ -1007,15 +1099,77 @@ PendingTabOrder TakeContiguousPlan(HeaderRecord& record, std::vector<NativeVisua
     return {group, addedIndex, std::move(order), changed};
 }
 
-void CaptureNativeOrder(HeaderRecord& record, c::TabView const& tab) {
+void CaptureNativeOrder(HeaderRecord& record, c::TabView const& tab, Inspectable const& dragged) {
     record.nativeDragBefore.clear();
+    record.nativeDragMemberships.clear();
+    record.nativeDragAccepted = false;
+    record.nativeDragLeftWindow = false;
     record.nativeDragChanges = 0;
-    record.nativeOrderProbe = true;
+    record.nativeOrderProbe = false;
     record.nativeOrderProbeReady = false;
+    record.nativeDraggedItem = dragged ? winrt::make_weak(dragged) : winrt::weak_ref<Inspectable>{};
+    // Explicit native interaction supersedes any still-queued programmatic move.
+    record.pendingOrderGroup = 0;
+    record.pendingOrderAnchor = winrt::weak_ref<Inspectable>{};
+    record.pendingOrderAdded = winrt::weak_ref<Inspectable>{};
+    record.pendingBlockGroup = 0;
+    record.pendingBlockBefore.clear();
     VisitNativeItems(tab,[&](Inspectable const& item) {
         record.nativeDragBefore.push_back(winrt::make_weak(item));
+        uint64_t groupId = 0;
+        for (auto const& group : record.groups) if (HasMember(group,item)) {
+            groupId=group.id;break;
+        }
+        record.nativeDragMemberships.push_back(groupId);
     });
+    // Do not freeze visual refresh if capture itself failed.
+    record.nativeOrderProbe = true;
     ETG_LOG(L"ETG order: drag before count=%u",unsigned(record.nativeDragBefore.size()));
+}
+
+// Observe the committed native reorder, never intercept the native tab drag.
+// Check the identities and memberships captured at drag start before touching
+// our own model; transfers to another window, a cancel, or concurrent changes
+// cannot accidentally assign a different tab.
+void ApplyNativeDragMembership(HeaderRecord& record, std::vector<NativeVisual>& visuals) {
+    if (!record.nativeOrderProbeReady || !record.nativeDragAccepted || record.nativeDragLeftWindow) return;
+    auto dragged = record.nativeDraggedItem.get();
+    if (!dragged || visuals.size() != record.nativeDragBefore.size() ||
+        record.nativeDragMemberships.size() != visuals.size()) return;
+    std::vector<size_t> order;
+    size_t oldDragged = visuals.size(), newDragged = visuals.size();
+    for (size_t i=0;i<visuals.size();++i) {
+        size_t old=visuals.size();
+        for (size_t j=0;j<record.nativeDragBefore.size();++j)
+            if (record.nativeDragBefore[j].get() == visuals[i].item) {old=j;break;}
+        if (old==visuals.size() ||
+            std::find(order.begin(),order.end(),old)!=order.end() ||
+            visuals[i].groupId != record.nativeDragMemberships[old]) {
+            ETG_LOG(L"ETG drag: source identities or memberships changed; ignored");
+            return;
+        }
+        order.push_back(old);
+        if (visuals[i].item == dragged) {oldDragged=old;newDragged=i;}
+    }
+    if (newDragged == visuals.size()) return;
+    auto decision=PlanNativeTabDrop(record.nativeDragMemberships,order,oldDragged);
+    if (!decision.valid) {
+        ETG_LOG(L"ETG drag: no verified single-item position change; membership retained");
+        return;
+    }
+    auto oldGroup = visuals[newDragged].groupId;
+    if (decision.group != oldGroup) {
+        if (decision.group) {
+            // Explorer placed the item next to the crossed group already:
+            // do not invoke the context-action append/reorder path.
+            if (!Assign(record,decision.group,dragged,false)) return;
+        } else Unassign(record,dragged);
+        visuals[newDragged].groupId=decision.group;
+    }
+    ETG_LOG(L"ETG drag: from=%u to=%u old-group=%llu new-group=%llu changed=%d",
+        unsigned(oldDragged+1),unsigned(newDragged+1),
+        static_cast<unsigned long long>(oldGroup),static_cast<unsigned long long>(decision.group),
+        int(oldGroup != decision.group));
 }
 
 void LogNativeOrderAfter(HeaderRecord& record, std::vector<NativeVisual> const& visuals) {
@@ -1048,6 +1202,9 @@ void LogNativeOrderAfter(HeaderRecord& record, std::vector<NativeVisual> const& 
     ETG_LOG(L"ETG order: drag after source=[%s] visible X=[%s] preserved=%d item-events=%u",
         sourceOrder.c_str(),spatialOrder.c_str(),int(allFound),record.nativeDragChanges);
     record.nativeDragBefore.clear();
+    record.nativeDragMemberships.clear();
+    record.nativeDraggedItem = winrt::weak_ref<Inspectable>{};
+    record.nativeDragAccepted = false;
 }
 
 bool OwnsHidden(HeaderRecord& record, NativeVisual const& v) {
@@ -1204,23 +1361,8 @@ void RefreshAccents(HeaderRecord& record, std::vector<NativeVisual> const& visua
     }
 }
 
-// Only reorder our own group model; never modify Explorer's tab collection.
-bool MoveGroup(HeaderRecord& record, uint64_t source, uint64_t target, bool after) {
-    auto& groups = record.groups;
-    auto from = std::find_if(groups.begin(), groups.end(), [source](auto const& g){return g.id == source;});
-    auto to = std::find_if(groups.begin(), groups.end(), [target](auto const& g){return g.id == target;});
-    if (from == groups.end() || to == groups.end() || from == to) return false;
-    auto src = from - groups.begin();
-    auto dst = to - groups.begin() + (after ? 1 : 0);
-    if (src < dst) --dst;
-    if (src == dst) return false;
-    if (src < dst) std::rotate(groups.begin()+src, groups.begin()+src+1, groups.begin()+dst+1);
-    else std::rotate(groups.begin()+dst, groups.begin()+src, groups.begin()+src+1);
-    return true;
-}
-
-// This is an in-process pointer gesture on our own grip, not a native
-// TabView drag/drop. Explorer cannot interpret it as moving a real tab.
+// Pointer capture belongs only to our dedicated group grip. Native Explorer
+// tab dragging and normal group chip clicks continue to own their own gestures.
 void ResetGroupDrag(HeaderRecord& record) noexcept {
     c::Border grip{nullptr};
     try { grip = record.dragGrip.get(); } catch (...) {}
@@ -1233,99 +1375,168 @@ void ResetGroupDrag(HeaderRecord& record) noexcept {
 }
 
 struct GroupDrop {
-    uint64_t target = 0;
-    bool after = false;
+    bool valid = false;
+    size_t boundary = 0;
 };
-GroupDrop GetGroupDrop(HeaderRecord& record, x::Input::PointerRoutedEventArgs const& args) {
-    auto chips = record.chips.get();
-    auto scroll = record.chipScroll.get();
-    if (!chips || !scroll) return {};
-    auto viewport = args.GetCurrentPoint(scroll).Position();
-    if (viewport.X < 0 || viewport.Y < 0 || viewport.X > scroll.ActualWidth() ||
-        viewport.Y > scroll.ActualHeight()) return {};
-    auto point = args.GetCurrentPoint(chips).Position();
-    GroupDrop last{};
-    for (auto const& v : record.chipVisuals) {
-        auto button = v.button.get();
-        if (!button || button.ActualWidth() <= 0) continue;
-        auto left = button.TransformToVisual(chips).TransformPoint({0,0}).X;
-        auto width = button.ActualWidth();
-        if (point.X < left + width)
-            return {v.id, point.X >= left + width/2};
-        last = {v.id, true};
+
+struct GroupDropSpan {
+    size_t first,last;
+    uint64_t group;
+    double left=0,right=0;
+    bool measured=false;
+};
+
+// Resolve target boundaries using the actual native items and real inline
+// chip geometry. A collapsed group is represented by its chip. Every
+// nonempty group is treated as one block, never a target in its interior.
+GroupDrop GetGroupDrop(HeaderRecord& record, std::vector<NativeVisual> const& visuals,
+                       x::Input::PointerRoutedEventArgs const& args) {
+    auto host=record.inlineHost.get();
+    auto list=record.inlineList.get();
+    auto canvas=record.inlineCanvas.get();
+    if (host && list && canvas) {
+        auto p=args.GetCurrentPoint(host).Position();
+        auto origin=list.TransformToVisual(host).TransformPoint({0,0});
+        double leftLimit=origin.X,rightLimit=origin.X+list.ActualWidth();
+        if (p.X >= leftLimit-2 && p.X <= rightLimit+2 && p.Y >= origin.Y-3 &&
+            p.Y <= origin.Y+list.ActualHeight()+3) {
+            std::vector<GroupDropSpan> spans;
+            for(size_t i=0;i<visuals.size();) {
+                size_t end=i;
+                auto group=visuals[i].groupId;
+                if(group) while(end+1<visuals.size() && visuals[end+1].groupId==group) ++end;
+                GroupDropSpan span{i,end,group};
+                auto include=[&](x::FrameworkElement const& element) {
+                    if (!element || element.Visibility()!=x::Visibility::Visible ||
+                        element.ActualWidth() <= 0) return;
+                    auto x0=element.TransformToVisual(host).TransformPoint({0,0}).X;
+                    double l=(std::max)(leftLimit,double(x0));
+                    double r=(std::min)(rightLimit,double(x0)+element.ActualWidth());
+                    if(r<=l) return;
+                    if(!span.measured) {span.left=l;span.right=r;span.measured=true;}
+                    else {span.left=(std::min)(span.left,l);span.right=(std::max)(span.right,r);}
+                };
+                for(size_t j=i;j<=end;++j) if(visuals[j].container) include(visuals[j].container);
+                if(group) for(auto const& chip : record.chipVisuals) if(chip.id==group) {
+                    auto button=chip.button.get();
+                    if(button && x::Media::VisualTreeHelper::GetParent(button) == canvas.as<x::DependencyObject>())
+                        include(button);
+                }
+                if(span.measured) spans.push_back(span);
+                i=end+1;
+            }
+            double nearest=24.0;
+            GroupDrop result{};
+            for(auto const& span : spans) {
+                if(p.X>=span.left && p.X<=span.right) {
+                    if(span.group==record.dragGroup) return {};
+                    return {true,p.X < (span.left+span.right)/2 ? span.first : span.last+1};
+                }
+                if(span.group==record.dragGroup) continue;
+                auto distance=p.X<span.left ? span.left-p.X : p.X-span.right;
+                if(distance<nearest) {
+                    nearest=distance;
+                    result={true,p.X<span.left ? span.first : span.last+1};
+                }
+            }
+            if(result.valid) return result;
+        }
     }
-    return last;
+    // If a native anchor was unavailable, a fallback chip can still target
+    // the real first/last member of another group.
+    auto chips=record.chips.get();
+    auto scroll=record.chipScroll.get();
+    if(!chips || !scroll || scroll.Visibility()!=x::Visibility::Visible) return {};
+    auto viewport=args.GetCurrentPoint(scroll).Position();
+    if(viewport.X<0 || viewport.Y<0 || viewport.X>scroll.ActualWidth() ||
+        viewport.Y>scroll.ActualHeight()) return {};
+    auto point=args.GetCurrentPoint(chips).Position();
+    for(auto const& v:record.chipVisuals) {
+        if(v.id==record.dragGroup) continue;
+        auto button=v.button.get();
+        if(!button || button.ActualWidth()<=0 ||
+           x::Media::VisualTreeHelper::GetParent(button)!=chips.as<x::DependencyObject>()) continue;
+        auto left=button.TransformToVisual(chips).TransformPoint({0,0}).X;
+        if(point.X<left || point.X>left+button.ActualWidth()) continue;
+        size_t first=visuals.size(),last=visuals.size();
+        for(size_t i=0;i<visuals.size();++i) if(visuals[i].groupId==v.id) {
+            if(first==visuals.size()) first=i;
+            last=i;
+        }
+        if(first==visuals.size()) return {};
+        return {true,point.X < left+button.ActualWidth()/2 ? first : last+1};
+    }
+    return {};
 }
+
 void ConnectGroupGrip(std::shared_ptr<HeaderRecord> const& record, c::Border const& grip,
                       uint64_t id) {
-    std::weak_ptr<HeaderRecord> weak = record;
-    c::ToolTipService::SetToolTip(grip, winrt::box_value(winrt::hstring(L"Drag to reorder group")));
-    grip.PointerPressed([weak,id](Inspectable const& sender, x::Input::PointerRoutedEventArgs const& args) {
+    std::weak_ptr<HeaderRecord> weak=record;
+    c::ToolTipService::SetToolTip(grip,winrt::box_value(winrt::hstring(L"Drag to move all tabs in this group")));
+    grip.PointerPressed([weak,id](Inspectable const& sender,x::Input::PointerRoutedEventArgs const& args) {
         try {
-            auto state = weak.lock();
-            if (!GroupsActive() || !state || state->dragGroup || state->groups.size() < 2 ||
-                !FindGroup(*state,id)) return;
-            auto g = sender.as<c::Border>();
-            auto chips = state->chips.get();
-            if (!chips || !args.GetCurrentPoint(g).Properties().IsLeftButtonPressed()) return;
-            // Handle only the grip's left-button press, preserving right-click and
-            // ordinary clicks on the group chip itself.
+            auto state=weak.lock();
+            if(!GroupsActive() || !state || state->dragGroup || state->nativeAutoBusy ||
+               state->groupBatchBusy || state->nativeOrderProbe || state->nativeOrderProbeReady || state->nativeAutoDisabled) return;
+            auto group=FindGroup(*state,id);
+            auto tab=state->tab.get();
+            auto g=sender.as<c::Border>();
+            if(!group || group->members.empty() || !tab ||
+               !args.GetCurrentPoint(g).Properties().IsLeftButtonPressed()) return;
             args.Handled(true);
-            if (!g.CapturePointer(args.Pointer())) return;
-            state->dragGroup = id;
-            state->dragPointer = args.Pointer().PointerId();
-            state->dragGrip = winrt::make_weak(g);
-            state->dragStartX = args.GetCurrentPoint(chips).Position().X;
-        } catch (...) {
-            if (auto state = weak.lock()) ResetGroupDrag(*state);
-        }
+            if(!g.CapturePointer(args.Pointer())) return;
+            state->dragGroup=id;
+            state->dragPointer=args.Pointer().PointerId();
+            state->dragGrip=winrt::make_weak(g);
+            state->dragStartX=args.GetCurrentPoint(tab).Position().X;
+        } catch(...) {if(auto state=weak.lock()) ResetGroupDrag(*state);}
     });
-    grip.PointerMoved([weak,id](Inspectable const&, x::Input::PointerRoutedEventArgs const& args) {
+    grip.PointerMoved([weak,id](Inspectable const&,x::Input::PointerRoutedEventArgs const& args) {
         try {
-            auto state = weak.lock();
-            if (!GroupsActive() || !state || state->dragGroup != id ||
-                state->dragPointer != args.Pointer().PointerId()) return;
+            auto state=weak.lock();
+            if(!GroupsActive() || !state || state->dragGroup!=id ||
+               state->dragPointer!=args.Pointer().PointerId()) return;
             args.Handled(true);
-            auto chips = state->chips.get();
-            if (!chips) return;
-            auto xPos = args.GetCurrentPoint(chips).Position().X;
-            auto drop = std::abs(xPos-state->dragStartX) >= 6 ? GetGroupDrop(*state,args) : GroupDrop{};
-            for (auto const& v : state->chipVisuals)
-                if (auto b = v.button.get()) b.Opacity(!drop.target ? 1.0 :
-                    v.id == id ? 0.55 : v.id == drop.target ? 0.78 : 1.0);
-        } catch (...) {}
+            auto tab=state->tab.get();
+            if(!tab) return;
+            bool dragging=std::abs(args.GetCurrentPoint(tab).Position().X-state->dragStartX)>=6;
+            for(auto const& v:state->chipVisuals) if(v.id==id)
+                if(auto button=v.button.get()) button.Opacity(dragging?0.55:1.0);
+        } catch(...) {}
     });
-    grip.PointerReleased([weak,id](Inspectable const&, x::Input::PointerRoutedEventArgs const& args) {
+    grip.PointerReleased([weak,id](Inspectable const&,x::Input::PointerRoutedEventArgs const& args) {
         try {
-            auto state = weak.lock();
-            if (!state || state->dragGroup != id || state->dragPointer != args.Pointer().PointerId()) return;
+            auto state=weak.lock();
+            if(!state || state->dragGroup!=id || state->dragPointer!=args.Pointer().PointerId()) return;
             args.Handled(true);
-            GroupDrop drop{};
-            if (auto chips = state->chips.get()) {
-                auto px = args.GetCurrentPoint(chips).Position().X;
-                if (std::abs(px-state->dragStartX) >= 6) drop = GetGroupDrop(*state,args);
+            auto tab=state->tab.get();
+            if(GroupsActive() && tab && std::abs(args.GetCurrentPoint(tab).Position().X-state->dragStartX)>=6) {
+                auto visuals=SnapshotTabs(*state,tab);
+                auto drop=GetGroupDrop(*state,visuals,args);
+                if(drop.valid) {
+                    std::vector<winrt::weak_ref<Inspectable>> before;
+                    for(auto const& v:visuals) before.push_back(winrt::make_weak(v.item));
+                    state->pendingBlockBefore=std::move(before);
+                    state->pendingBlockBoundary=drop.boundary;
+                    state->pendingBlockGroup=id;
+                    ETG_LOG(L"ETG block: requested group=%llu boundary=%u",
+                        static_cast<unsigned long long>(id),unsigned(drop.boundary));
+                }
             }
             ResetGroupDrag(*state);
-            if (GroupsActive() && drop.target && MoveGroup(*state,id,drop.target,drop.after))
-                ETG_LOG(L"ETG group reorder: source=%llu target=%llu after=%d",
-                    static_cast<unsigned long long>(id), static_cast<unsigned long long>(drop.target),
-                    int(drop.after));
             ScheduleVisualRefresh(state);
-        } catch (...) {
-            if (auto state = weak.lock()) {
-                ResetGroupDrag(*state);
-                ScheduleVisualRefresh(state);
-            }
+        } catch(...) {
+            if(auto state=weak.lock()) {ResetGroupDrag(*state);ScheduleVisualRefresh(state);}
         }
     });
-    auto cancel = [weak,id](Inspectable const&, x::Input::PointerRoutedEventArgs const& args) {
+    auto cancel=[weak,id](Inspectable const&,x::Input::PointerRoutedEventArgs const& args) {
         try {
-            if (auto state = weak.lock()) if (state->dragGroup == id &&
-                state->dragPointer == args.Pointer().PointerId()) {
+            if(auto state=weak.lock()) if(state->dragGroup==id &&
+                state->dragPointer==args.Pointer().PointerId()) {
                 ResetGroupDrag(*state);
                 ScheduleVisualRefresh(state);
             }
-        } catch (...) {}
+        } catch(...) {}
     };
     grip.PointerCanceled(cancel);
     grip.PointerCaptureLost(cancel);
@@ -1574,7 +1785,7 @@ void RefreshInlinePlacement(std::shared_ptr<HeaderRecord> const& record,
                 continue; // Never replace an Explorer/other mod binding.
             for (auto const& v : record->chipVisuals) if (v.id == plan.id)
                 if (auto chip = v.button.get()) {
-                    const double width = (std::min)(145.0,(std::max)(88.0,70.0+6.0*group->name.size()));
+                    const double width = (std::min)(165.0,(std::max)(106.0,88.0+6.0*group->name.size()));
                     desired.push_back({plan.id,anchor,chip,width,plan.trailing});
                     break;
                 }
@@ -1624,7 +1835,7 @@ void RefreshInlinePlacement(std::shared_ptr<HeaderRecord> const& record,
             if (!chips.Children().IndexOf(d.button,index)) continue;
             chips.Children().RemoveAt(index);
             for (auto const& v : record->chipVisuals) if (v.id==d.id)
-                if (auto grip = v.grip.get()) grip.Visibility(x::Visibility::Collapsed);
+                if (auto grip = v.grip.get()) grip.Visibility(x::Visibility::Visible);
             d.button.Width(d.width);
             // Keep measured size; initial position is updated on native layout.
             d.button.Visibility(x::Visibility::Collapsed);
@@ -1662,7 +1873,7 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
     for (auto const& g : record->groups) {
         c::Button chip;
         chip.Height(28);
-        chip.MaxWidth(145);
+        chip.MaxWidth(165);
         chip.Padding(x::Thickness{7,2,7,2});
         chip.CornerRadius(x::CornerRadius{6,6,6,6});
         auto const& rgb = kColors[g.color % ARRAYSIZE(kColors)];
@@ -1672,7 +1883,7 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
         content.Orientation(c::Orientation::Horizontal);
         content.Spacing(5);
         c::Border groupGrip{nullptr};
-        if (record->groups.size() > 1) {
+        if (!g.members.empty()) {
             // An unobtrusive dedicated grip avoids stealing native tab drags.
             c::Border grip;
             groupGrip = grip;
@@ -1706,7 +1917,7 @@ void RefreshChips(std::shared_ptr<HeaderRecord> const& record) {
         x::Automation::AutomationProperties::SetName(chip, winrt::hstring(
             g.name + (g.collapsed ? L", expand group" : L", collapse group")));
         c::ToolTipService::SetToolTip(chip, winrt::box_value(winrt::hstring(
-            g.name + (g.collapsed ? L" - click to expand" : L" - click to collapse (one tab must remain visible)") + L"; right-click for tabs")));
+            g.name + (g.collapsed ? L" - click to expand" : L" - click to collapse (one tab must remain visible)") + L"; drag grip to move group; right-click for tabs")));
         chip.Click([weak,id](auto const&, auto const&) {
             try { if (auto state = weak.lock()) ToggleGroup(state,id); }
             catch (...) { ETG_LOG(L"ETG visual: toggle failed 0x%08X", unsigned(winrt::to_hresult())); }
@@ -1914,10 +2125,104 @@ bool TryApplyContiguousOrder(std::shared_ptr<HeaderRecord> const& record,
     return true;
 }
 
+// A whole-group move is an explicitly planned series of the same verified
+// Stage 5B3 single-item operation. Each step must match the full native order
+// and the original selection before a subsequent write. No bulk clear/replace,
+// closing/reopening, or additional writes after an unexpected result.
+struct GroupBatchGuard {
+    HeaderRecord& record;
+    explicit GroupBatchGuard(HeaderRecord& state): record(state) {record.groupBatchBusy=true;}
+    ~GroupBatchGuard() {record.groupBatchBusy=false;}
+};
+
+bool TryApplyGroupBlock(std::shared_ptr<HeaderRecord> const& record,
+                        c::TabView const& tab, std::vector<NativeVisual> const& visuals) {
+    if(!record->pendingBlockGroup) return false;
+    auto group=record->pendingBlockGroup;
+    auto boundary=record->pendingBlockBoundary;
+    auto snapshot=std::move(record->pendingBlockBefore);
+    record->pendingBlockBefore.clear();
+    record->pendingBlockGroup=0;
+    if(record->nativeAutoDisabled || record->nativeOrderProbe || record->nativeAutoBusy ||
+       record->dragGroup || snapshot.size()!=visuals.size()) {
+        ETG_LOG(L"ETG block: stale or unavailable group drag; no changes");return false;
+    }
+    std::vector<uint64_t> memberships;
+    std::vector<Inspectable> expected;
+    for(size_t i=0;i<visuals.size();++i) {
+        if(snapshot[i].get()!=visuals[i].item) {
+            ETG_LOG(L"ETG block: native order changed before drop; no changes");return false;
+        }
+        memberships.push_back(visuals[i].groupId);
+        expected.push_back(visuals[i].item);
+    }
+    auto plan=PlanGroupBlockOrder(memberships,group,boundary);
+    if(!plan.valid || plan.moves.empty() || plan.moves.size()>64) {
+        ETG_LOG(L"ETG block: invalid, unchanged, scattered or overly large plan; no changes");return false;
+    }
+    auto selected=tab.SelectedItem();
+    if(!selected) return false;
+    auto baseline=MeasureNativeLayout(tab,visuals);
+    size_t completed=0;
+    bool touched=false;
+    {
+        GroupBatchGuard guard(*record);
+        for(auto move:plan.moves) {
+            if(!GroupsActive() || record->nativeAutoDisabled) break;
+            auto current=SnapshotTabs(*record,tab);
+            bool exact=current.size()==expected.size() && tab.SelectedItem()==selected;
+            if(exact) for(size_t i=0;i<current.size();++i)
+                if(current[i].item!=expected[i]) {exact=false;break;}
+            if(!exact || move.from>=current.size() || current[move.from].groupId!=group) break;
+            auto order=IdentityOrder(current.size());
+            if(!ApplyIndexMove(order,move)) break;
+            std::vector<Inspectable> next;
+            for(auto index:order) next.push_back(expected[index]);
+            PendingTabOrder single{group,move.from,std::move(order),true};
+            if(!TryApplyContiguousOrder(record,tab,current,single)) break;
+            touched=true;
+            auto after=SnapshotTabs(*record,tab);
+            exact=after.size()==next.size() && tab.SelectedItem()==selected;
+            if(exact) for(size_t i=0;i<after.size();++i)
+                if(after[i].item!=next[i]) {exact=false;break;}
+            if(!exact || record->nativeAutoDisabled) break;
+            expected=std::move(next);
+            ++completed;
+        }
+        if(touched) {
+            // Keep the first pre-drag measurement, not a transient measurement
+            // while the group's owned margins/visibility were cleared.
+            record->nativeLayoutBefore=baseline;
+            record->nativeLayoutPending=true;
+        }
+        if(completed!=plan.moves.size() && touched) record->nativeAutoDisabled=true;
+        if(completed==plan.moves.size()) {
+            // Native tab order remains authoritative; keep the dropdown/fallback
+            // group order consistent as well. Empty groups stay at the end.
+            auto actual=SnapshotTabs(*record,tab);
+            auto first=[&](uint64_t id) {
+                for(size_t i=0;i<actual.size();++i) if(actual[i].groupId==id) return i;
+                return actual.size();
+            };
+            std::stable_sort(record->groups.begin(),record->groups.end(),[&](Group const& a,Group const& b){
+                return first(a.id)<first(b.id);
+            });
+            record->chipSignature.clear();
+        }
+        ETG_LOG(L"ETG block: completed=%u planned=%u selection=%d disabled=%d",
+            unsigned(completed),unsigned(plan.moves.size()),int(tab.SelectedItem()==selected),
+            int(record->nativeAutoDisabled));
+        if(completed!=plan.moves.size() && touched)
+            ETG_LOG(L"ETG block: stopped at last verified step; inspect native order");
+    }
+    if(touched) ScheduleVisualRefresh(record);
+    return touched;
+}
+
 // A queued refresh uses freshly resolved containers after native notifications
 // have settled. This readback is diagnostic only; never force a second reorder.
 void VerifyAutoOrder(HeaderRecord& record, c::TabView const& tab,
-                     std::vector<NativeVisual> const& visuals) {
+                     std::vector<NativeVisual> const& visuals, bool newUserDrag = false) {
     if (record.nativeAutoExpected.empty()) return;
     auto expected = std::move(record.nativeAutoExpected);
     record.nativeAutoExpected.clear();
@@ -1927,7 +2232,7 @@ void VerifyAutoOrder(HeaderRecord& record, c::TabView const& tab,
     if (matches) for (size_t i=0; i<visuals.size(); ++i)
         if (expected[i].get() != visuals[i].item) { matches = false; break; }
     const bool selection = selected && tab.SelectedItem() == selected;
-    if (!matches || !selection) record.nativeAutoDisabled = true;
+    if (!matches || (!selection && !newUserDrag)) record.nativeAutoDisabled = true;
     ETG_LOG(L"ETG auto: settled source-match=%d selection=%d count=%u disabled=%d",
         int(matches),int(selection),unsigned(visuals.size()),int(record.nativeAutoDisabled));
 }
@@ -1988,7 +2293,7 @@ void QueuePostMoveLayout(std::shared_ptr<HeaderRecord> const& record) {
     record->queue.TryEnqueue(d::DispatcherQueuePriority::Low,[weak,before,generation]() noexcept {
         try {
             auto state = weak.lock();
-            if (!GroupsActive() || !state || state->nativeAutoBusy || state->nativeOrderProbe ||
+            if (!GroupsActive() || !state || state->nativeAutoBusy || state->groupBatchBusy || state->nativeOrderProbe ||
                 state->dragGroup || state->nativeLayoutGeneration != generation) return;
             auto tab = state->tab.get();
             auto header = state->header.get();
@@ -2021,7 +2326,7 @@ void QueuePostMoveLayout(std::shared_ptr<HeaderRecord> const& record) {
 }
 
 void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
-    if (!GroupsActive() || record->nativeAutoBusy) return;
+    if (!GroupsActive() || record->nativeAutoBusy || record->groupBatchBusy || record->nativeOrderProbe || record->dragGroup) return;
     auto tab = record->tab.get();
     auto header = record->header.get();
     if (!tab || !header || tab.TabStripHeader() != header.as<Inspectable>()) return;
@@ -2029,7 +2334,9 @@ void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     auto visuals = SnapshotTabs(*record, tab);
     try {
         VerifyAutoOrder(*record,tab,visuals);
+        ApplyNativeDragMembership(*record,visuals);
         LogNativeOrderAfter(*record,visuals);
+        if(TryApplyGroupBlock(record,tab,visuals)) return;
         auto plan = TakeContiguousPlan(*record,visuals);
         if (TryApplyContiguousOrder(record,tab,visuals,plan)) return;
     } catch (...) {
@@ -2413,32 +2720,62 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
             } catch (...) {
                 ETG_LOG(L"ETG visual: native tab event registration failed 0x%08X", unsigned(winrt::to_hresult()));
             }
-            // Observe native drags only. Never modify their payload or
-            // accept a drop until the Explorer-specific behavior is verified.
+            // Observe native drags and classify only confirmed same-window moves.
+            // Never change Explorer's payload, handled status or drop acceptance.
             try {
                 record->nativeDragStart = target.TabDragStarting([weak](auto const&, auto const& args) {
                     try {
                         auto state = weak.lock();
-                        if (!GroupsActive() || !state) return;
-                        if (auto tab = state->tab.get()) CaptureNativeOrder(*state,tab);
+                        if (!GroupsActive() || !state || state->nativeAutoBusy || state->groupBatchBusy ||
+                            state->dragGroup || !state->nativeDragCompleteRegistered) return;
+                        if (auto tab = state->tab.get()) {
+                            if(!state->nativeAutoExpected.empty() || state->nativeOrderProbeReady) {
+                                auto visuals=SnapshotTabs(*state,tab);
+                                VerifyAutoOrder(*state,tab,visuals,true);
+                                ApplyNativeDragMembership(*state,visuals);
+                                LogNativeOrderAfter(*state,visuals);
+                            }
+                            CaptureNativeOrder(*state,tab,args.Item());
+                        }
                         ETG_LOG(L"ETG native drag: starting item=%d", int(bool(args.Item())));
                     } catch (...) {}
                 });
                 record->nativeDragStartRegistered = true;
                 record->nativeDragComplete = target.TabDragCompleted([weak](auto const&, auto const& args) {
+                    auto state=weak.lock();
+                    if(!state) return;
+                    const bool captured=state->nativeOrderProbe;
+                    // Always release the active-drag guard even if event args
+                    // or a weak reference are no longer accessible.
+                    state->nativeOrderProbe=false;
+                    state->nativeOrderProbeReady=state->nativeOrderProbeReady || captured;
+                    state->nativeDragAccepted=false;
                     try {
-                        if (!GroupsActive()) return;
-                        ETG_LOG(L"ETG native drag: completed result=%d item=%d", int(args.DropResult()), int(bool(args.Item())));
-                        if (auto state = weak.lock()) {
-                            state->nativeOrderProbeReady = state->nativeOrderProbe;
-                            state->nativeOrderProbe = false;
-                            ScheduleVisualRefresh(state);
+                        if(GroupsActive()) {
+                            auto result=args.DropResult();
+                            auto item=args.Item();
+                            state->nativeDragAccepted=captured && !state->nativeDragLeftWindow && item &&
+                                result==winrt::Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move &&
+                                state->nativeDraggedItem.get()==item;
+                            ETG_LOG(L"ETG native drag: completed result=%d item=%d",int(result),int(bool(item)));
                         }
                     } catch (...) {}
+                    try {ScheduleVisualRefresh(state);} catch (...) {}
                 });
                 record->nativeDragCompleteRegistered = true;
                 record->nativeDragOutside = target.TabDroppedOutside([weak](auto const&, auto const&) {
-                    try { if (GroupsActive() && weak.lock()) ETG_LOG(L"ETG native drag: outside"); } catch (...) {}
+                    try {
+                        if(auto state=weak.lock()) {
+                            state->nativeDragLeftWindow=true;
+                            state->nativeDragAccepted=false;
+                            state->nativeOrderProbeReady=state->nativeOrderProbeReady || state->nativeOrderProbe;
+                            state->nativeOrderProbe=false;
+                            if(GroupsActive()) {
+                                ETG_LOG(L"ETG native drag: outside");
+                                ScheduleVisualRefresh(state);
+                            }
+                        }
+                    } catch (...) {}
                 });
                 record->nativeDragOutsideRegistered = true;
             } catch (...) {
@@ -2766,7 +3103,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 5B3: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 5C: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -2803,6 +3140,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 5B3: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 5C: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
