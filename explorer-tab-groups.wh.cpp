@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 5C: native group and tab drag-and-drop
-// @version         0.6.0
+// @version         0.6.1
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -33,6 +33,9 @@ Dragging a native tab within the same window adopts the group of the member
 it crosses at the drop position, or leaves a group when crossing an ungrouped tab.
 An unchanged or ambiguous native drop leaves membership unchanged.
 Cross-window drags remain Explorer-owned; persistence is not implemented.
+Equal-width tabs reserve space for the inline group headers where the native
+template allows it. When the native tab strip scrolls, arrow buttons in the
+Groups header allow horizontal navigation; the Groups menu remains available.
 At least one visible tab is preserved. Stage 5C Windows validation is pending.
 Test with disposable tabs and History disabled.
 After disabling this test build, restart Explorer before retesting/upgrading.
@@ -187,6 +190,11 @@ struct OwnedMargin {
     x::Thickness original{}, applied{};
 };
 
+struct OwnedTabWidth {
+    winrt::weak_ref<c::TabViewItem> tab;
+    double original = 0, applied = 0;
+};
+
 struct NativeLayoutMetrics {
     double viewWidth = 0;
     double meanTabWidth = 0;
@@ -226,6 +234,15 @@ struct HeaderRecord {
     winrt::weak_ref<c::Canvas> inlineCanvas;
     std::vector<InlineSlot> inlineSlots;
     std::vector<OwnedMargin> inlineMargins;
+    std::vector<OwnedTabWidth> inlineWidths;
+    winrt::weak_ref<c::ScrollViewer> inlineScroll;
+    winrt::weak_ref<c::Button> scrollBack, scrollForward;
+    winrt::event_token scrollViewToken{};
+    bool scrollViewRegistered = false;
+    bool scrollViewUnavailable = false;
+    bool inlineWidthUnavailable = false;
+    bool scrollOverflow = false;
+    unsigned offscreenHeaders = 0;
     winrt::event_token inlineLayoutToken{};
     bool inlineLayoutRegistered = false;
     bool inlineBusy = false;
@@ -1557,6 +1574,32 @@ void RestoreInlineMargins(HeaderRecord& record) noexcept {
     record.inlineMargins.clear();
 }
 
+// MaxWidth is a layout cap; Explorer still owns Width and computes it
+// normally. Release only the exact local value installed by this mod.
+bool OwnsInlineWidth(OwnedTabWidth const& entry, c::TabViewItem const& tab) {
+    auto property = x::FrameworkElement::MaxWidthProperty();
+    return tab && entry.tab.get() == tab && !tab.GetBindingExpression(property) &&
+        tab.ReadLocalValue(property) != x::DependencyProperty::UnsetValue() &&
+        tab.MaxWidth() == entry.applied;
+}
+
+void RestoreInlineWidths(HeaderRecord& record) noexcept {
+    for (auto const& entry : record.inlineWidths) try {
+        if (auto tab = entry.tab.get())
+            if (OwnsInlineWidth(entry,tab))
+                tab.ClearValue(x::FrameworkElement::MaxWidthProperty());
+    } catch (...) {}
+    record.inlineWidths.clear();
+}
+
+void HideInlineNavigation(HeaderRecord& record) noexcept {
+    try {
+        if (auto back = record.scrollBack.get()) back.Visibility(x::Visibility::Collapsed);
+        if (auto next = record.scrollForward.get()) next.Visibility(x::Visibility::Collapsed);
+    } catch (...) {}
+    record.scrollOverflow = false;
+}
+
 // The removal/insertion callbacks can recalculate native tab widths. Leave
 // the header/overlay parented and its fallback scroll in its current state
 // during that operation; moving the chips back to the left would temporarily
@@ -1565,6 +1608,7 @@ void RestoreInlineMargins(HeaderRecord& record) noexcept {
 void PrepareForNativeMove(HeaderRecord& record) noexcept {
     const bool wasBusy = record.inlineBusy;
     record.inlineBusy = true;
+    RestoreInlineWidths(record);
     RestoreInlineMargins(record);
     record.inlineSlots.clear();
     try {
@@ -1578,6 +1622,7 @@ void PrepareForNativeMove(HeaderRecord& record) noexcept {
 void ResetInlinePlacement(HeaderRecord& record) noexcept {
     const bool wasBusy = record.inlineBusy;
     record.inlineBusy = true;
+    RestoreInlineWidths(record);
     RestoreInlineMargins(record);
     try {
         auto canvas = record.inlineCanvas.get();
@@ -1611,6 +1656,16 @@ void RemoveInlineHost(HeaderRecord& record) noexcept {
     } catch (...) {}
     record.inlineLayoutRegistered = false;
     try {
+        if (auto scroll = record.inlineScroll.get())
+            if (record.scrollViewRegistered) scroll.ViewChanged(record.scrollViewToken);
+    } catch (...) {}
+    record.scrollViewRegistered = false;
+    record.scrollViewUnavailable = false;
+    record.inlineWidthUnavailable = false;
+    record.offscreenHeaders = 0;
+    record.inlineScroll = winrt::weak_ref<c::ScrollViewer>{};
+    HideInlineNavigation(record);
+    try {
         auto host = record.inlineHost.get();
         auto canvas = record.inlineCanvas.get();
         if (host && canvas) {
@@ -1637,14 +1692,157 @@ x::FrameworkElement FindNamedVisual(x::DependencyObject const& parent, wchar_t c
     return nullptr;
 }
 
+// Work from the native TabColumn's maximum budget, not its current
+// Auto-sized ActualWidth: using the latter would repeatedly shrink the tabs.
+// Width() is Explorer's requested equal width, independent of our MaxWidth.
+double PlanInlineWidthCap(double budget, double margins, size_t visibleCount) {
+    if (!std::isfinite(budget) || !std::isfinite(margins) || budget <= 0 ||
+        margins < 0 || !visibleCount) return 0;
+    // Keep names reasonably readable; anything wider than the viewport
+    // at this floor is handled by native horizontal scrolling.
+    return (std::max)(96.0,std::floor((budget-margins)/double(visibleCount)));
+}
+
+void RefreshInlineWidths(HeaderRecord& record) noexcept {
+    if (record.inlineBusy || record.inlineUnavailable || record.inlineWidthUnavailable ||
+        record.nativeAutoBusy || record.groupBatchBusy || record.nativeOrderProbe || record.dragGroup) return;
+    try {
+        auto tab = record.tab.get();
+        auto host = record.inlineHost.get();
+        auto list = record.inlineList.get();
+        if (!tab || !host || !list || record.inlineSlots.empty() ||
+            tab.TabWidthMode() != c::TabViewWidthMode::Equal) {
+            RestoreInlineWidths(record);
+            return;
+        }
+        auto columns = host.ColumnDefinitions();
+        auto index = c::Grid::GetColumn(list);
+        if (index < 0 || static_cast<uint32_t>(index) >= columns.Size() ||
+            c::Grid::GetColumnSpan(list) != 1) {
+            RestoreInlineWidths(record);
+            return;
+        }
+        auto capacity = columns.GetAt(static_cast<uint32_t>(index)).MaxWidth();
+        // Require a real finite budget from Explorer's native layout.
+        if (!std::isfinite(capacity) || capacity <= 0 || tab.ActualWidth() <= 0 ||
+            capacity > tab.ActualWidth()+24) {
+            RestoreInlineWidths(record);
+            return;
+        }
+        auto padding = tab.Padding();
+        double budget = capacity - 24 - padding.Left - padding.Right;
+        if (auto scroll = record.inlineScroll.get())
+            if (scroll.ActualWidth() > 0)
+                budget -= (std::max)(0.0,list.ActualWidth()-scroll.ActualWidth());
+        auto visuals = SnapshotTabs(record,tab);
+        std::vector<c::TabViewItem> visible;
+        size_t visibleCount = 0;
+        double margins = 0;
+        for (auto const& v : visuals) {
+            if (!v.container) {
+                // Count potentially visible, unrealized items as well.
+                if (!GroupHidden(record,v.groupId)) ++visibleCount;
+                continue;
+            }
+            if (v.container.Visibility() != x::Visibility::Visible) continue;
+            ++visibleCount;
+            visible.push_back(v.container);
+            auto margin = v.container.Margin();
+            margins += margin.Left+margin.Right;
+        }
+        auto cap = PlanInlineWidthCap(budget,margins,visibleCount);
+        // Reconcile existing ownership. No native Width, MinWidth, binding,
+        // item model, or scroll setting is changed by this layout pass.
+        auto property = x::FrameworkElement::MaxWidthProperty();
+        auto needed = [&](c::TabViewItem const& item, double original) {
+            return cap > 0 && std::isfinite(item.Width()) &&
+                item.Width() > cap+0.5 && original > cap+0.5 &&
+                item.MinWidth() <= cap;
+        };
+        bool changed = false;
+        auto& widths = record.inlineWidths;
+        for (auto it = widths.begin(); it != widths.end();) {
+            auto item = it->tab.get();
+            const bool owned = OwnsInlineWidth(*it,item);
+            if (!owned || std::find(visible.begin(),visible.end(),item) == visible.end() ||
+                !needed(item,it->original)) {
+                if (owned) item.ClearValue(property);
+                it = widths.erase(it);
+                changed = true;
+                continue;
+            }
+            if (it->applied != cap) {
+                // Record the new value before the setter for cleanup on error.
+                it->applied = cap;
+                item.MaxWidth(cap);
+                changed = true;
+            }
+            ++it;
+        }
+        for (auto const& item : visible) {
+            if (item.ReadLocalValue(property) != x::DependencyProperty::UnsetValue() ||
+                item.GetBindingExpression(property)) continue;
+            auto original = item.MaxWidth();
+            if (!needed(item,original)) continue;
+            widths.push_back({winrt::make_weak(item),original,cap});
+            item.MaxWidth(cap);
+            changed = true;
+        }
+        if (changed)
+            ETG_LOG(L"ETG overflow: tab-budget=%.1f margins=%.1f visible=%u cap=%.1f capped=%u",
+                budget,margins,unsigned(visibleCount),cap,unsigned(widths.size()));
+    } catch (...) {
+        RestoreInlineWidths(record);
+        record.inlineWidthUnavailable = true;
+        ETG_LOG(L"ETG overflow: adaptive width unavailable 0x%08X",unsigned(winrt::to_hresult()));
+    }
+}
+
+void UpdateInlineNavigation(HeaderRecord& record) noexcept {
+    try {
+        auto viewer = record.inlineScroll.get();
+        auto back = record.scrollBack.get();
+        auto next = record.scrollForward.get();
+        if (!viewer || !back || !next || record.inlineSlots.empty()) {
+            HideInlineNavigation(record);
+            return;
+        }
+        const double range = viewer.ScrollableWidth();
+        const double offset = viewer.HorizontalOffset();
+        const bool overflow = std::isfinite(range) && range > 1;
+        auto visibility = overflow ? x::Visibility::Visible : x::Visibility::Collapsed;
+        if (back.Visibility() != visibility) back.Visibility(visibility);
+        if (next.Visibility() != visibility) next.Visibility(visibility);
+        const bool canBack = overflow && offset > 1;
+        const bool canNext = overflow && offset < range-1;
+        if (back.IsEnabled() != canBack) back.IsEnabled(canBack);
+        if (next.IsEnabled() != canNext) next.IsEnabled(canNext);
+        if (record.scrollOverflow != overflow) {
+            record.scrollOverflow = overflow;
+            ETG_LOG(L"ETG overflow: navigation=%d range=%.1f viewport=%.1f",
+                int(overflow),range,viewer.ViewportWidth());
+        }
+    } catch (...) { HideInlineNavigation(record); }
+}
+
 void PositionInlineChips(HeaderRecord& record) {
     if (!GroupsActive() || record.nativeAutoBusy || record.inlineBusy || record.inlineUnavailable || record.inlineSlots.empty()) return;
     auto host = record.inlineHost.get();
     auto list = record.inlineList.get();
     auto canvas = record.inlineCanvas.get();
     if (!host || !list || !canvas) return;
+    // Clip to the real native ScrollViewer, not its outer ListView
+    // (which can also contain native scroll buttons).
     auto origin = list.TransformToVisual(host).TransformPoint({0,0});
-    const double minX = origin.X, maxX = minX + list.ActualWidth();
+    double minX = origin.X, maxX = minX + list.ActualWidth();
+    try {
+        if (auto viewer = record.inlineScroll.get()) if (viewer.ActualWidth() > 0) {
+            auto pos = viewer.TransformToVisual(host).TransformPoint({0,0});
+            minX = (std::max)(minX,double(pos.X));
+            maxX = (std::min)(maxX,double(pos.X)+viewer.ActualWidth());
+        }
+    } catch (...) {}
+    unsigned offscreen = 0;
     for (auto const& slot : record.inlineSlots) {
         auto chip = slot.button.get();
         auto anchor = slot.anchor.get();
@@ -1668,7 +1866,49 @@ void PositionInlineChips(HeaderRecord& record) {
         }
         const auto vis = visible ? x::Visibility::Visible : x::Visibility::Collapsed;
         if (chip.Visibility() != vis) chip.Visibility(vis);
+        if (!visible) ++offscreen;
     }
+    UpdateInlineNavigation(record);
+    if (record.offscreenHeaders != offscreen) {
+        record.offscreenHeaders = offscreen;
+        auto viewer = record.inlineScroll.get();
+        ETG_LOG(L"ETG overflow: offscreen=%u total=%u scrollable=%.1f",
+            offscreen,unsigned(record.inlineSlots.size()),viewer ? viewer.ScrollableWidth() : 0.0);
+    }
+}
+
+void ConnectInlineScroll(std::shared_ptr<HeaderRecord> const& record) noexcept {
+    if (record->scrollViewUnavailable || record->inlineScroll.get()) return;
+    try {
+        auto list = record->inlineList.get();
+        if (!list) return;
+        auto viewer = FindNamedVisual(list,L"ScrollViewer",8).try_as<c::ScrollViewer>();
+        if (!viewer) return;
+        record->inlineScroll = winrt::make_weak(viewer);
+        std::weak_ptr<HeaderRecord> weak = record;
+        record->scrollViewToken = viewer.ViewChanged([weak](auto const&,auto const&) {
+            try { if (auto state = weak.lock()) PositionInlineChips(*state); } catch (...) {}
+        });
+        record->scrollViewRegistered = true;
+    } catch (...) {
+        record->scrollViewUnavailable = true;
+        HideInlineNavigation(*record);
+        ETG_LOG(L"ETG overflow: native scroll discovery unavailable 0x%08X",unsigned(winrt::to_hresult()));
+    }
+}
+
+void ScrollNativeTabs(std::shared_ptr<HeaderRecord> const& record, int direction) noexcept {
+    try {
+        if (!GroupsActive() || record->nativeAutoBusy || record->nativeOrderProbe ||
+            record->groupBatchBusy || record->dragGroup) return;
+        auto viewer = record->inlineScroll.get();
+        if (!viewer || viewer.ScrollableWidth() <= 1) return;
+        const auto distance = (std::max)(72.0,viewer.ViewportWidth()*0.65);
+        const auto target = (std::max)(0.0,(std::min)(viewer.ScrollableWidth(),
+            viewer.HorizontalOffset()+direction*distance));
+        viewer.ChangeView(target,nullptr,nullptr,true);
+        PositionInlineChips(*record);
+    } catch (...) {}
 }
 
 bool EnsureInlineHost(std::shared_ptr<HeaderRecord> const& record, c::TabView const& tab) {
@@ -1699,7 +1939,15 @@ bool EnsureInlineHost(std::shared_ptr<HeaderRecord> const& record, c::TabView co
     grid.Children().Append(canvas);
     std::weak_ptr<HeaderRecord> weak = record;
     record->inlineLayoutToken = tab.LayoutUpdated([weak](auto const&, auto const&) {
-        try { if (auto state = weak.lock()) PositionInlineChips(*state); }
+        try {
+            if (auto state = weak.lock()) {
+                if (!GroupsActive() || state->inlineBusy || state->nativeAutoBusy ||
+                    state->groupBatchBusy || state->nativeOrderProbe || state->dragGroup) return;
+                ConnectInlineScroll(state);
+                RefreshInlineWidths(*state);
+                PositionInlineChips(*state);
+            }
+        }
         catch (...) {
             if (auto state = weak.lock()) {
                 state->inlineUnavailable = true;
@@ -1797,7 +2045,13 @@ void RefreshInlinePlacement(std::shared_ptr<HeaderRecord> const& record,
             if (d.id!=old.id || d.anchor!=old.anchor.get() || d.button!=old.button.get() ||
                 d.width!=old.width || d.trailing!=old.trailing) {same=false;break;}
         }
-        if (same) { PositionInlineChips(*record); return; }
+        if (same) {
+            ConnectInlineScroll(record);
+            RefreshInlineWidths(*record);
+            PositionInlineChips(*record);
+            if (record->inlineSlots.empty()) HideInlineNavigation(*record);
+            return;
+        }
 
         ResetInlinePlacement(*record);
         auto canvas = record->inlineCanvas.get();
@@ -1845,6 +2099,9 @@ void RefreshInlinePlacement(std::shared_ptr<HeaderRecord> const& record,
         }
         scroll.Visibility(chips.Children().Size() ? x::Visibility::Visible : x::Visibility::Collapsed);
         record->inlineBusy = false;
+        ConnectInlineScroll(record);
+        RefreshInlineWidths(*record);
+        if (record->inlineSlots.empty()) HideInlineNavigation(*record);
         ETG_LOG(L"ETG inline: anchored %u group headers",unsigned(record->inlineSlots.size()));
         // LayoutUpdated will place the chips after the reserved space is measured.
     } catch (...) {
@@ -2309,7 +2566,7 @@ void QueuePostMoveLayout(std::shared_ptr<HeaderRecord> const& record) {
             reflow();
             auto settled = MeasureNativeLayout(tab,SnapshotTabs(*state,tab));
             bool refreshed = false;
-            if (NeedsNativeWidthRefresh(before,settled)) {
+            if (state->inlineWidths.empty() && NeedsNativeWidthRefresh(before,settled)) {
                 refreshed = RefreshNativeEqualWidths(tab);
                 if (refreshed) reflow();
             }
@@ -2686,6 +2943,27 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
             chips.Spacing(4);
             scroll.Content(chips);
             header.Children().Append(button);
+            std::weak_ptr<HeaderRecord> weakScroll = record;
+            auto makeNav = [&](int direction) {
+                c::Button nav;
+                nav.Width(28);
+                nav.Height(28);
+                nav.Padding(x::Thickness{0,0,0,0});
+                nav.Content(winrt::box_value(winrt::hstring(direction < 0 ? L"‹" : L"›")));
+                auto title = winrt::hstring(direction < 0 ? L"Scroll tabs left" : L"Scroll tabs right");
+                x::Automation::AutomationProperties::SetName(nav,title);
+                c::ToolTipService::SetToolTip(nav,winrt::box_value(title));
+                nav.Visibility(x::Visibility::Collapsed);
+                nav.Click([weakScroll,direction](auto const&,auto const&) {
+                    if (auto state = weakScroll.lock()) ScrollNativeTabs(state,direction);
+                });
+                header.Children().Append(nav);
+                return nav;
+            };
+            auto back = makeNav(-1);
+            auto next = makeNav(1);
+            record->scrollBack = winrt::make_weak(back);
+            record->scrollForward = winrt::make_weak(next);
             header.Children().Append(scroll);
             record->header = winrt::make_weak(header);
             record->chips = winrt::make_weak(chips);
@@ -3103,7 +3381,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 5C: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 5C v0.6.1: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -3140,6 +3418,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 5C: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 5C v0.6.1: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
