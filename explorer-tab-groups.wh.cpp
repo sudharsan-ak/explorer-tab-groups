@@ -1,20 +1,20 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 5C: native group and tab drag-and-drop
-// @version         0.6.2
+// @description     Stage 6: persistent native Explorer tab groups
+// @version         0.7.0
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -lruntimeobject -loleaut32 -lgdi32 -ladvapi32
+// @compilerOptions -lole32 -lruntimeobject -loleaut32 -lgdi32 -ladvapi32 -lshell32 -luuid
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
 /*
-# Explorer Tab Groups - Stage 5C
+# Explorer Tab Groups - Stage 6
 
-Experimental in-memory tab grouping. Disable other XAML diagnostics consumers
+Experimental persistent tab grouping. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
 Adds a native Groups dropdown to the existing Explorer tab strip.
 Create named, colored groups from Groups or the native tab context menu.
@@ -32,14 +32,21 @@ its existing native items as a block, with its collapsed state retained.
 Dragging a native tab within the same window adopts the group of the member
 it crosses at the drop position, or leaves a group when crossing an ungrouped tab.
 An unchanged or ambiguous native drop leaves membership unchanged.
-Cross-window drags remain Explorer-owned; persistence is not implemented.
+Cross-window drags remain Explorer-owned. Group layouts are saved locally,
+separately from Explorer Tab History, in %LOCALAPPDATA%\ExplorerTabGroups.
+A uniquely matching native window is restored automatically; no tabs are
+opened on startup. Use Groups > Restore saved groups to reopen missing group
+folders explicitly in a window with no groups. Existing tabs are reused,
+unrelated tabs stay open, and ambiguous duplicate/window matches are deferred.
+The selected item stays visible, even when its saved group was collapsed.
+Unresolved or unavailable folders are retained in the original saved layout.
 Equal-width tabs reserve space for the inline group headers where the native
 template allows it. When the native tab strip scrolls, arrow buttons in the
 Groups header allow horizontal navigation; the Groups menu remains available.
 Limit the native tab viewport as well as individual tab widths, reserving the
 native add-tab column and a conservative caption-button gutter. Excess tabs
 scroll instead of pushing the add-tab button into the window controls.
-At least one visible tab is preserved. Stage 5C Windows validation is pending.
+At least one visible tab is preserved. Stage 6 Windows validation is pending.
 Test with disposable tabs and History disabled.
 After disabling this test build, restart Explorer before retesting/upgrading.
 */
@@ -50,6 +57,11 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #include <unknwn.h>
 #include <ocidl.h>
 #include <xamlom.h>
+#include <exdisp.h>
+#include <servprov.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <shlguid.h>
 #include <winrt/base.h>
 #ifdef GetCurrentTime
 #undef GetCurrentTime
@@ -79,6 +91,7 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <iterator>
 
 namespace {
 constexpr CLSID kTap = {0x3d094277, 0x8fba, 0x4e3f,
@@ -217,6 +230,179 @@ struct NativeLayoutMetrics {
     unsigned visibleCount = 0;
 };
 
+// Persist a window's ordered native locations separately from its live
+// identities. Neither a window handle nor a display title is a disk key.
+struct SavedGroup {
+    uint64_t id = 0;
+    std::wstring name;
+    unsigned color = 0;
+    bool collapsed = false;
+};
+struct SavedSlot {
+    std::wstring location;
+    uint64_t group = 0;
+};
+struct SavedLayout {
+    std::wstring id;
+    std::vector<SavedGroup> groups;
+    std::vector<SavedSlot> tabs;
+};
+constexpr size_t kMaxLayouts = 64, kMaxSavedTabs = 128, kMaxSavedGroups = 64;
+constexpr size_t kMaxStoreBytes = 4*1024*1024, kMaxLocation = 32768;
+
+bool SameLocation(std::wstring const& a, std::wstring const& b) {
+    if (a.empty() || b.empty()) return false;
+    return CompareStringOrdinal(a.c_str(),int(a.size()),b.c_str(),int(b.size()),TRUE)==CSTR_EQUAL;
+}
+
+bool ValidStoredText(std::wstring const& value,size_t maximum) {
+    return !value.empty() && value.size()<=maximum &&
+        std::all_of(value.begin(),value.end(),[](wchar_t c){return c!=0 && uint32_t(c)<=0xffff;});
+}
+
+bool ValidLayout(SavedLayout const& value) {
+    if (!ValidStoredText(value.id,64) || value.groups.empty() ||
+        value.groups.size()>kMaxSavedGroups || value.tabs.empty() ||
+        value.tabs.size()>kMaxSavedTabs) return false;
+    std::vector<uint64_t> ids;
+    for (auto const& group : value.groups) {
+        if (!group.id || group.id>1000000000 || !ValidStoredText(group.name,48) || group.color>=8 ||
+            std::find(ids.begin(),ids.end(),group.id)!=ids.end()) return false;
+        ids.push_back(group.id);
+    }
+    for (auto const& tab : value.tabs)
+        if (!ValidStoredText(tab.location,kMaxLocation) ||
+            (tab.group && std::find(ids.begin(),ids.end(),tab.group)==ids.end())) return false;
+    return true;
+}
+
+bool SameLayout(SavedLayout const& a, SavedLayout const& b) {
+    if (a.id!=b.id || a.groups.size()!=b.groups.size() || a.tabs.size()!=b.tabs.size()) return false;
+    for (size_t i=0;i<a.groups.size();++i) {
+        auto const& x=a.groups[i]; auto const& y=b.groups[i];
+        if (x.id!=y.id || x.name!=y.name || x.color!=y.color || x.collapsed!=y.collapsed) return false;
+    }
+    for (size_t i=0;i<a.tabs.size();++i)
+        if (a.tabs[i].group!=b.tabs[i].group || !SameLocation(a.tabs[i].location,b.tabs[i].location)) return false;
+    return true;
+}
+
+// Versioned, length-prefixed local file. Explicit little-endian code units
+// avoid ABI/padding dependence and allow tabs, Unicode and long paths.
+struct LayoutWriter {
+    std::vector<uint8_t> bytes;
+    void put(uint32_t n) { for (int i=0;i<4;++i) bytes.push_back(uint8_t(n>>(8*i))); }
+    void str(std::wstring const& s) { put(uint32_t(s.size())); for (auto ch:s) put(uint32_t(ch)); }
+};
+struct LayoutReader {
+    std::vector<uint8_t> const& bytes;
+    size_t pos=0;
+    bool ok=true;
+    uint32_t get() {
+        if (!ok || pos>bytes.size() || bytes.size()-pos<4) {ok=false;return 0;}
+        uint32_t n=0; for (int i=0;i<4;++i) n|=uint32_t(bytes[pos++])<<(8*i);
+        return n;
+    }
+    std::wstring str(size_t max) {
+        auto n=get();
+        if (!ok || n>max || n>(bytes.size()-pos)/4) {ok=false;return {};}
+        std::wstring s;
+        s.reserve(n);
+        for (uint32_t i=0;i<n;++i) {
+            auto ch=get();
+            if (!ch || ch>0xffff) {ok=false;return {};}
+            s.push_back(wchar_t(ch));
+        }
+        return s;
+    }
+};
+
+bool EncodeLayouts(std::vector<SavedLayout> const& values, std::vector<uint8_t>& out) {
+    if (values.size()>kMaxLayouts) return false;
+    LayoutWriter w; w.put(0x31475445); w.put(uint32_t(values.size())); // ETG1
+    std::vector<std::wstring> ids;
+    for (auto const& l:values) {
+        if (!ValidLayout(l) || std::find(ids.begin(),ids.end(),l.id)!=ids.end()) return false;
+        ids.push_back(l.id);
+        w.str(l.id); w.put(uint32_t(l.groups.size())); w.put(uint32_t(l.tabs.size()));
+        for (auto const& g:l.groups) {
+            w.put(uint32_t(g.id)); w.str(g.name); w.put(g.color); w.put(g.collapsed?1:0);
+        }
+        for (auto const& t:l.tabs) {w.str(t.location);w.put(uint32_t(t.group));}
+        if (w.bytes.size()>kMaxStoreBytes) return false;
+    }
+    out=std::move(w.bytes); return true;
+}
+
+bool DecodeLayouts(std::vector<uint8_t> const& bytes, std::vector<SavedLayout>& out) {
+    if (bytes.size()>kMaxStoreBytes) return false;
+    LayoutReader r{bytes};
+    if (r.get()!=0x31475445) return false;
+    auto count=r.get();
+    if (!r.ok || count>kMaxLayouts) return false;
+    std::vector<SavedLayout> result;
+    for (uint32_t i=0;i<count;++i) {
+        SavedLayout l; l.id=r.str(64);
+        auto groups=r.get(), tabs=r.get();
+        if (!r.ok || groups>kMaxSavedGroups || tabs>kMaxSavedTabs) return false;
+        for (uint32_t j=0;j<groups;++j) {
+            SavedGroup g; g.id=r.get(); g.name=r.str(48); g.color=r.get();
+            auto flag=r.get(); if (flag>1) return false;
+            g.collapsed=flag!=0; l.groups.push_back(std::move(g));
+        }
+        for (uint32_t j=0;j<tabs;++j) {auto path=r.str(kMaxLocation);auto group=r.get();l.tabs.push_back({std::move(path),group});}
+        if (!r.ok || !ValidLayout(l)) return false;
+        for (auto const& old:result) if (old.id==l.id) return false;
+        result.push_back(std::move(l));
+    }
+    if (!r.ok || r.pos!=bytes.size()) return false;
+    out=std::move(result);return true;
+}
+
+// Each saved occurrence is matched once, in native order. For automatic
+// restore require the full window multiset; ambiguous duplicate reorders
+// are not auto-restored. Explicit restore may keep additional unrelated
+// tabs, but never guesses between extra copies of a grouped location.
+struct RestorePlan {
+    bool valid=false;
+    std::vector<size_t> mapping; // saved index -> live index, npos if absent
+    std::vector<std::wstring> missing;
+};
+constexpr size_t kNoSlot = size_t(-1);
+
+RestorePlan PlanRestore(SavedLayout const& saved,std::vector<std::wstring> const& live,bool manual) {
+    RestorePlan p;
+    if (!ValidLayout(saved) || live.empty() || live.size()>kMaxSavedTabs) return p;
+    if (!manual && live.size()!=saved.tabs.size()) return p;
+    bool exact=live.size()==saved.tabs.size();
+    if (exact) for(size_t i=0;i<live.size();++i)
+        if(!SameLocation(live[i],saved.tabs[i].location)) {exact=false;break;}
+    if(exact) {
+        p.valid=true;
+        for(size_t i=0;i<live.size();++i)p.mapping.push_back(i);
+        return p;
+    }
+    p.mapping.assign(saved.tabs.size(),kNoSlot);
+    std::vector<bool> used(live.size(),false);
+    for(size_t i=0;i<saved.tabs.size();++i) {
+        auto const& slot=saved.tabs[i];
+        size_t sc=0,lc=0;bool grouped=false;
+        for(auto const& t:saved.tabs) if(SameLocation(t.location,slot.location)) {++sc;grouped|=t.group!=0;}
+        for(auto const& loc:live) if(SameLocation(loc,slot.location)) ++lc;
+        if(!manual && (sc!=lc || sc>1)) return {};
+        if(manual && grouped && lc>sc) return {};
+        size_t j=0;
+        for(;j<live.size();++j) if(!used[j] && SameLocation(live[j],slot.location))break;
+        if(j<live.size()) {p.mapping[i]=j;used[j]=true;}
+        else if(!manual) return {};
+        else if(grouped) p.missing.push_back(slot.location);
+    }
+    p.valid=true;return p;
+}
+
+struct RestoreJob;
+struct PersistBinding {winrt::weak_ref<Inspectable> item; HWND hwnd=nullptr;};
+
 struct HeaderRecord {
     winrt::weak_ref<c::TabView> tab;
     winrt::weak_ref<c::DropDownButton> button;
@@ -297,12 +483,336 @@ struct HeaderRecord {
     NativeLayoutMetrics nativeLayoutBefore;
     uint64_t nativeLayoutGeneration = 0;
     bool nativeLayoutPending = false;
+    // Persistence data is UI-thread confined except the queued flag.
+    std::atomic<bool> persistTickQueued{false};
+    HWND persistRoot=nullptr,persistCandidateRoot=nullptr,persistActive=nullptr,manualRoot=nullptr;
+    HWND persistInteractionRoot=nullptr;
+    winrt::weak_ref<Inspectable> persistActiveItem;
+    unsigned persistActiveStable=0,persistPathStable=0;
+    ULONGLONG persistActiveTick=0,persistPathTick=0,manualDeadline=0;
+    std::vector<PersistBinding> persistBindings;
+    std::vector<std::wstring> persistPaths;
+    std::wstring persistId,manualId,persistStatus=L"Waiting for folder locations";
+    SavedLayout persistLastQueued,persistBaseline;
+    bool persistPartial=false;
+    std::shared_ptr<RestoreJob> restoreJob;
 };
 
 std::mutex g_headersLock;
 std::vector<std::shared_ptr<HeaderRecord>> g_headers;
 std::atomic<unsigned> g_installed{0};
 std::atomic<unsigned> g_removed{0};
+
+struct ShellTabLocation {
+    HWND hwnd=nullptr;
+    std::wstring path;
+    std::vector<std::wstring> names;
+};
+struct ShellWindowLocations {
+    HWND root=nullptr, active=nullptr;
+    DWORD process=0;
+    std::vector<ShellTabLocation> tabs;
+};
+struct ShellLocationSnapshot {
+    ULONGLONG tick=0;
+    std::vector<ShellWindowLocations> windows;
+};
+struct RestoreJob {
+    HWND root=nullptr;
+    std::vector<HWND> expected;
+    std::vector<std::pair<HWND,std::wstring>> expectedPaths;
+    std::vector<std::wstring> missing;
+    // 0 queued/running, 1 all requested tabs verified, 2 partial/failure.
+    std::atomic<int> result{0};
+    std::atomic<bool> cancelled{false};
+};
+struct LayoutChange {
+    SavedLayout layout;
+    bool remove=false;
+};
+std::mutex g_persistLock;
+std::shared_ptr<const ShellLocationSnapshot> g_locations;
+std::vector<SavedLayout> g_savedLayouts;
+std::vector<LayoutChange> g_layoutChanges;
+std::vector<std::shared_ptr<RestoreJob>> g_restoreJobs;
+struct LayoutClaim {std::weak_ptr<HeaderRecord> record;HWND root=nullptr;};
+std::unordered_map<std::wstring,LayoutClaim> g_layoutClaims;
+bool g_storeReady=false;
+
+std::wstring NewLayoutId() {
+    GUID id{};
+    if(FAILED(CoCreateGuid(&id)))return {};
+    wchar_t buf[40]{};
+    if(!StringFromGUID2(id,buf,ARRAYSIZE(buf)))return {};
+    return buf;
+}
+
+std::wstring LayoutStorePath() {
+    DWORD size=GetEnvironmentVariableW(L"LOCALAPPDATA",nullptr,0);
+    if(!size || size>32768)return {};
+    std::wstring base(size,L'\0');
+    DWORD got=GetEnvironmentVariableW(L"LOCALAPPDATA",base.data(),size);
+    if(!got || got>=size)return {};
+    base.resize(got);base+=L"\\ExplorerTabGroups";
+    if(!CreateDirectoryW(base.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS)return {};
+    return base+L"\\layouts-v1.dat";
+}
+
+bool ReadLayouts(std::wstring const& path,std::vector<SavedLayout>& out) {
+    HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file==INVALID_HANDLE_VALUE) {
+        if(GetLastError()==ERROR_FILE_NOT_FOUND){out.clear();return true;}
+        return false;
+    }
+    LARGE_INTEGER size{};std::vector<uint8_t> bytes;
+    bool ok=GetFileSizeEx(file,&size) && size.QuadPart>=8 && size.QuadPart<=kMaxStoreBytes;
+    if(ok) {
+        bytes.resize(static_cast<size_t>(size.QuadPart));DWORD n=0;
+        ok=ReadFile(file,bytes.data(),DWORD(bytes.size()),&n,nullptr) && n==bytes.size();
+    }
+    CloseHandle(file);return ok && DecodeLayouts(bytes,out);
+}
+
+bool WriteLayouts(std::wstring const& path,std::vector<SavedLayout> const& values) {
+    std::vector<uint8_t> bytes;
+    if(!EncodeLayouts(values,bytes))return false;
+    auto id=NewLayoutId();if(id.empty())return false;
+    auto temp=path+L"."+id+L".tmp";
+    HANDLE file=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file==INVALID_HANDLE_VALUE)return false;
+    DWORD n=0;
+    const bool written=WriteFile(file,bytes.data(),DWORD(bytes.size()),&n,nullptr) &&
+        n==bytes.size() && FlushFileBuffers(file);
+    CloseHandle(file);
+    bool ok=written && MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+    if(!ok)DeleteFileW(temp.c_str());
+    return ok;
+}
+
+// Merge transactions against the latest disk state under a cross-process
+// lock. An invalid or unreadable existing file is never replaced.
+void ServiceLayoutStore() {
+    auto path=LayoutStorePath();if(path.empty())return;
+    HANDLE mutex=CreateMutexW(nullptr,FALSE,L"Local\\ExplorerTabGroups.Layouts.v1");
+    if(!mutex)return;
+    DWORD held=WaitForSingleObject(mutex,250);
+    if(held!=WAIT_OBJECT_0 && held!=WAIT_ABANDONED){CloseHandle(mutex);return;}
+    struct Unlock {HANDLE h;~Unlock(){ReleaseMutex(h);CloseHandle(h);}} unlock{mutex};
+    std::vector<SavedLayout> disk;
+    if(!ReadLayouts(path,disk)) {
+        std::lock_guard<std::mutex> lock(g_persistLock);
+        if(g_storeReady || !g_savedLayouts.empty())ETG_LOG(L"ETG persist: store unreadable; preserving file");
+        g_storeReady=false;return;
+    }
+    std::vector<LayoutChange> changes;
+    {
+        std::lock_guard<std::mutex> lock(g_persistLock);
+        changes.swap(g_layoutChanges);
+    }
+    bool changed=false;
+    for(auto const& change:changes) {
+        auto it=std::find_if(disk.begin(),disk.end(),[&](auto const& l){return l.id==change.layout.id;});
+        if(change.remove) {
+            if(it!=disk.end()){disk.erase(it);changed=true;}
+        } else if(ValidLayout(change.layout)) {
+            if(it!=disk.end()) {if(!SameLayout(*it,change.layout)){*it=change.layout;changed=true;}}
+            else if(disk.size()<kMaxLayouts){disk.push_back(change.layout);changed=true;}
+            else ETG_LOG(L"ETG persist: saved layout capacity reached; existing data retained");
+        }
+    }
+    if(changed && !WriteLayouts(path,disk)) {
+        std::lock_guard<std::mutex> lock(g_persistLock);
+        // Older pending writes first, so a newer update wins on retry.
+        g_layoutChanges.insert(g_layoutChanges.begin(),changes.begin(),changes.end());
+        ETG_LOG(L"ETG persist: write failed; will retry");return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_persistLock);
+        g_savedLayouts=std::move(disk);g_storeReady=true;
+    }
+    if(changed)ETG_LOG(L"ETG persist: saved layout transaction (%u changes)",unsigned(changes.size()));
+}
+
+bool ReadShellTab(IDispatch* dispatch,ShellTabLocation& result,winrt::com_ptr<IShellBrowser>* browserOut=nullptr) {
+    winrt::com_ptr<::IServiceProvider> provider;
+    if(!dispatch || FAILED(dispatch->QueryInterface(__uuidof(::IServiceProvider),provider.put_void())))return false;
+    winrt::com_ptr<IShellBrowser> browser;
+    if(FAILED(provider->QueryService(SID_STopLevelBrowser,__uuidof(IShellBrowser),browser.put_void())))return false;
+    HWND hwnd=nullptr;
+    if(FAILED(browser->GetWindow(&hwnd)) || !hwnd)return false;
+    wchar_t cls[64]{};
+    if(!GetClassNameW(hwnd,cls,ARRAYSIZE(cls))||std::wcscmp(cls,L"ShellTabWindowClass")!=0)return false;
+    result.hwnd=hwnd;
+    if(browserOut){*browserOut=std::move(browser);return true;}
+    winrt::com_ptr<IShellView> view;
+    winrt::com_ptr<IFolderView> folder;
+    winrt::com_ptr<IPersistFolder2> persist;
+    if(FAILED(browser->QueryActiveShellView(view.put()))||
+       FAILED(view->QueryInterface(__uuidof(IFolderView),folder.put_void()))||
+       FAILED(folder->GetFolder(__uuidof(IPersistFolder2),persist.put_void())))return false;
+    PIDLIST_ABSOLUTE pidl=nullptr;
+    if(FAILED(persist->GetCurFolder(&pidl))||!pidl)return false;
+    struct FreePidl {PIDLIST_ABSOLUTE ptr;~FreePidl(){CoTaskMemFree(ptr);}} freePidl{pidl};
+    PWSTR parsing=nullptr;
+    if(SUCCEEDED(SHGetNameFromIDList(pidl,SIGDN_DESKTOPABSOLUTEPARSING,&parsing))&&parsing)
+        result.path=parsing;
+    CoTaskMemFree(parsing);
+    for(auto format:{SIGDN_NORMALDISPLAY,SIGDN_PARENTRELATIVE}) {
+        PWSTR name=nullptr;
+        if(SUCCEEDED(SHGetNameFromIDList(pidl,format,&name))&&name&&*name)result.names.emplace_back(name);
+        CoTaskMemFree(name);
+    }
+    winrt::com_ptr<IWebBrowser2> web;
+    if(SUCCEEDED(dispatch->QueryInterface(__uuidof(IWebBrowser2),web.put_void()))) {
+        BSTR name=nullptr;
+        if(SUCCEEDED(web->get_LocationName(&name))&&name&&*name)result.names.emplace_back(name);
+        SysFreeString(name);
+    }
+    return !result.path.empty() && result.path.size()<=kMaxLocation && !result.names.empty();
+}
+
+std::vector<HWND> NativeShellChildren(HWND root) {
+    std::vector<HWND> result;
+    for(HWND child=nullptr;(child=FindWindowExW(root,child,L"ShellTabWindowClass",nullptr))!=nullptr;) {
+        result.push_back(child);if(result.size()>kMaxSavedTabs)break;
+    }
+    return result;
+}
+bool SameHandles(std::vector<HWND> a,std::vector<HWND> b) {
+    if(a.size()!=b.size()) return false;
+    for(auto h:a)if(std::find(b.begin(),b.end(),h)==b.end())return false;
+    return true;
+}
+std::shared_ptr<ShellLocationSnapshot> ReadShellLocations() {
+    auto snap=std::make_shared<ShellLocationSnapshot>();
+    winrt::com_ptr<IShellWindows> windows;
+    if(FAILED(CoCreateInstance(CLSID_ShellWindows,nullptr,CLSCTX_ALL,__uuidof(IShellWindows),windows.put_void())))return snap;
+    long count=0;if(FAILED(windows->get_Count(&count))||count<0||count>1024)return snap;
+    for(long i=0;i<count && !g_stopping.load();++i) {
+        VARIANT index;VariantInit(&index);index.vt=VT_I4;index.lVal=i;
+        winrt::com_ptr<IDispatch> dispatch;
+        if(FAILED(windows->Item(index,dispatch.put()))||!dispatch)continue;
+        ShellTabLocation tab;
+        if(!ReadShellTab(dispatch.get(),tab))continue;
+        HWND root=GetAncestor(tab.hwnd,GA_ROOT);
+        if(!root||GetParent(tab.hwnd)!=root)continue;
+        wchar_t cls[64]{};
+        if(!GetClassNameW(root,cls,ARRAYSIZE(cls))||std::wcscmp(cls,L"CabinetWClass")!=0)continue;
+        DWORD process=0;GetWindowThreadProcessId(root,&process);
+        auto it=std::find_if(snap->windows.begin(),snap->windows.end(),[&](auto const& w){return w.root==root;});
+        if(it==snap->windows.end()) {
+            snap->windows.push_back({root,nullptr,process,{}});it=std::prev(snap->windows.end());
+        }
+        if(std::none_of(it->tabs.begin(),it->tabs.end(),[&](auto const& t){return t.hwnd==tab.hwnd;}))
+            it->tabs.push_back(std::move(tab));
+    }
+    // Incomplete COM results during creation/navigation are not evidence.
+    auto& entries=snap->windows;
+    entries.erase(std::remove_if(entries.begin(),entries.end(),[](auto& w){
+        auto native=NativeShellChildren(w.root);
+        std::vector<HWND> observed;for(auto const& t:w.tabs)observed.push_back(t.hwnd);
+        if(native.empty()||native.size()>kMaxSavedTabs||!SameHandles(native,observed))return true;
+        w.active=native.front();return false;
+    }),entries.end());
+    snap->tick=GetTickCount64();return snap;
+}
+
+bool LiveRestoreRoot(HWND root) {
+    DWORD pid=0;GetWindowThreadProcessId(root,&pid);
+    return !g_stopping.load() && !g_detached.load() && pid==GetCurrentProcessId() &&
+        IsWindow(root) && !IsIconic(root) && GetForegroundWindow()==root;
+}
+bool WaitRestore(DWORD ms) {return WaitForSingleObject(g_stop,ms)==WAIT_TIMEOUT;}
+
+bool NavigateVerifiedTab(HWND target,PCIDLIST_ABSOLUTE pidl) {
+    winrt::com_ptr<IShellWindows> windows;
+    if(FAILED(CoCreateInstance(CLSID_ShellWindows,nullptr,CLSCTX_ALL,__uuidof(IShellWindows),windows.put_void())))return false;
+    long count=0;if(FAILED(windows->get_Count(&count))||count>1024)return false;
+    for(long i=0;i<count;++i) {
+        VARIANT index;VariantInit(&index);index.vt=VT_I4;index.lVal=i;
+        winrt::com_ptr<IDispatch> dispatch;
+        if(FAILED(windows->Item(index,dispatch.put()))||!dispatch)continue;
+        ShellTabLocation tab;winrt::com_ptr<IShellBrowser> browser;
+        if(ReadShellTab(dispatch.get(),tab,&browser)&&tab.hwnd==target)
+            return SUCCEEDED(browser->BrowseObject(pidl,SBSP_ABSOLUTE|SBSP_SAMEBROWSER));
+    }
+    return false;
+}
+
+bool VerifyRestorePaths(HWND root,std::vector<std::pair<HWND,std::wstring>> const& expected) {
+    auto snap=ReadShellLocations();
+    for(auto const& window:snap->windows)if(window.root==root) {
+        if(window.tabs.size()!=expected.size())return false;
+        for(auto const& item:expected)
+            if(std::none_of(window.tabs.begin(),window.tabs.end(),[&](auto const& t){
+                return t.hwnd==item.first && SameLocation(t.path,item.second);
+            }))return false;
+        return true;
+    }
+    return false;
+}
+
+void RunRestoreJob(std::shared_ptr<RestoreJob> const& job) noexcept {
+    int result=1;
+    try {
+        auto expected=job->expected;
+        auto expectedPaths=job->expectedPaths;
+        for(auto const& path:job->missing) {
+            if(job->cancelled.load()||!LiveRestoreRoot(job->root)||!SameHandles(expected,NativeShellChildren(job->root))||
+                !VerifyRestorePaths(job->root,expectedPaths)){result=2;break;}
+            // Resolve and check the folder BEFORE opening a tab. Missing
+            // filesystem folders never cause empty tabs to be created.
+            bool filesystem=(path.size()>=3 && path[1]==L':' && (path[2]==L'\\'||path[2]==L'/')) ||
+                (path.size()>2 && path[0]==L'\\' && path[1]==L'\\');
+            if(filesystem) {
+                auto attr=GetFileAttributesW(path.c_str());
+                if(attr==INVALID_FILE_ATTRIBUTES || !(attr&FILE_ATTRIBUTE_DIRECTORY)){result=2;continue;}
+            } else if(path.rfind(L"::{",0)!=0) {result=2;continue;}
+            PIDLIST_ABSOLUTE pidl=nullptr;
+            if(FAILED(SHParseDisplayName(path.c_str(),nullptr,&pidl,0,nullptr))||!pidl){result=2;continue;}
+            struct FreePidl {PIDLIST_ABSOLUTE p;~FreePidl(){CoTaskMemFree(p);}} freePidl{pidl};
+            auto native=NativeShellChildren(job->root);
+            if(native.empty()||job->cancelled.load()||!LiveRestoreRoot(job->root)||!SameHandles(expected,native)){result=2;break;}
+            // Explicit user restore only. The same native new-tab command
+            // was previously confirmed by the independent History mod.
+            DWORD_PTR ignored=0;
+            if(!SendMessageTimeoutW(native.front(),WM_COMMAND,0xA21B,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,1200,&ignored)){result=2;break;}
+            HWND fresh=nullptr;auto deadline=GetTickCount64()+4000;
+            while(!job->cancelled.load()&&LiveRestoreRoot(job->root)&&GetTickCount64()<deadline) {
+                auto after=NativeShellChildren(job->root);
+                if(after.size()>expected.size()) {
+                    if(after.size()!=expected.size()+1)break;
+                    for(auto h:after)if(std::find(expected.begin(),expected.end(),h)==expected.end())fresh=h;
+                    auto want=expected;want.push_back(fresh);
+                    if(!fresh||!SameHandles(want,after)){fresh=nullptr;break;}
+                    break;
+                }
+                if(!SameHandles(expected,after)||!WaitRestore(80))break;
+            }
+            if(!fresh){result=2;break;}
+            expected.push_back(fresh);
+            bool navigated=false;deadline=GetTickCount64()+3000;
+            while(!job->cancelled.load()&&LiveRestoreRoot(job->root)&&SameHandles(expected,NativeShellChildren(job->root))&&GetTickCount64()<deadline) {
+                if(NavigateVerifiedTab(fresh,pidl)){navigated=true;break;}
+                if(!WaitRestore(100))break;
+            }
+            if(!navigated){result=2;break;}
+            bool verified=false;deadline=GetTickCount64()+5000;
+            while(!job->cancelled.load()&&LiveRestoreRoot(job->root)&&SameHandles(expected,NativeShellChildren(job->root))&&GetTickCount64()<deadline) {
+                auto snap=ReadShellLocations();
+                for(auto const& w:snap->windows)if(w.root==job->root)
+                    for(auto const& t:w.tabs)if(t.hwnd==fresh&&SameLocation(t.path,path))verified=true;
+                if(verified||!WaitRestore(120))break;
+            }
+            if(!verified){result=2;break;}
+            expectedPaths.push_back({fresh,path});
+        }
+    }catch(...){result=2;}
+    job->result.store(result);
+    ETG_LOG(L"ETG persist: explicit restore result=%d requested=%u",result,unsigned(job->missing.size()));
+}
+
 
 
 constexpr struct GroupColor {
@@ -698,6 +1208,8 @@ HWND ExplorerOwner(HWND hwnd) {
 }
 
 void ScheduleVisualRefresh(std::shared_ptr<HeaderRecord> const& record);
+void AppendPersistenceMenu(std::shared_ptr<HeaderRecord> const& record,
+    winrt::Windows::Foundation::Collections::IVector<c::MenuFlyoutItemBase> const& items);
 void ToggleGroup(std::shared_ptr<HeaderRecord> const& record, uint64_t id);
 void QueueSelectMember(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
                        winrt::weak_ref<Inspectable> target);
@@ -762,6 +1274,7 @@ void QueueEdit(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
     }
     HWND owner = ExplorerOwner(GetActiveWindow());
     if (!owner) owner = ExplorerOwner(GetForegroundWindow());
+    if (owner && !record->persistRoot) record->persistInteractionRoot=owner;
     if (!owner) {
         ETG_LOG(L"ETG groups: no Explorer owner for native dialog");
         return;
@@ -782,7 +1295,10 @@ c::MenuFlyoutItem ActionItem(std::wstring const& text,
     item.Click([weak, action](auto const&, auto const&) {
         if (!GroupsActive()) return;
         try {
-            if (auto state = weak.lock()) { action(state); ScheduleVisualRefresh(state); }
+            if (auto state = weak.lock()) {
+                if(!state->persistRoot)state->persistInteractionRoot=ExplorerOwner(GetForegroundWindow());
+                action(state); ScheduleVisualRefresh(state);
+            }
         } catch (...) {
             ETG_LOG(L"ETG groups: action failed 0x%08X", unsigned(winrt::to_hresult()));
         }
@@ -893,6 +1409,7 @@ void BuildGroupsMenu(std::shared_ptr<HeaderRecord> const& record, c::MenuFlyout 
     items.Clear();
     items.Append(ActionItem(L"Create new group", record,
         [](auto const& state) { QueueEdit(state, 0); }, bool(selected)));
+    AppendPersistenceMenu(record,items);
     if (record->groups.empty()) return;
     items.Append(c::MenuFlyoutSeparator());
     for (auto const& group : record->groups) {
@@ -2787,6 +3304,493 @@ void QueuePostMoveLayout(std::shared_ptr<HeaderRecord> const& record) {
     });
 }
 
+// UI-thread evidence; never dereference XAML objects on the Shell worker.
+struct TabLocationEvidence {
+    std::vector<std::wstring> names;
+    std::wstring hint;
+    HWND known=nullptr;
+};
+using CandidateGraph=std::vector<std::vector<size_t>>;
+
+bool NameMatches(TabLocationEvidence const& e,ShellTabLocation const& t) {
+    if(SameLocation(e.hint,t.path))return true;
+    for(auto const& name:e.names) {
+        if(SameLocation(name,t.path))return true;
+        for(auto const& alias:t.names)if(SameLocation(name,alias))return true;
+    }
+    return false;
+}
+
+CandidateGraph BuildGraph(std::vector<TabLocationEvidence> const& evidence,
+                           ShellWindowLocations const& shell,size_t selected,bool useKnown) {
+    CandidateGraph edges(evidence.size());
+    if(evidence.size()!=shell.tabs.size())return {};
+    for(size_t i=0;i<evidence.size();++i) {
+        auto const& e=evidence[i];
+        bool exactHint=false;
+        for(auto const& t:shell.tabs)if(SameLocation(e.hint,t.path))exactHint=true;
+        for(size_t j=0;j<shell.tabs.size();++j) {
+            auto const& t=shell.tabs[j];
+            if(i==selected && t.hwnd!=shell.active)continue;
+            if(exactHint && !SameLocation(e.hint,t.path))continue;
+            if(useKnown && i!=selected && e.known && e.known!=t.hwnd)continue;
+            if(NameMatches(e,t))edges[i].push_back(j);
+        }
+    }
+    return edges;
+}
+
+bool PerfectMatch(CandidateGraph const& edges,std::vector<size_t>& mapping) {
+    const auto n=edges.size();if(!n)return false;
+    std::vector<size_t> owner(n,kNoSlot);
+    mapping.assign(n,kNoSlot);
+    for(size_t row=0;row<n;++row) {
+        std::vector<bool> seen(n,false);
+        auto place=[&](auto&& self,size_t i)->bool {
+            for(auto j:edges[i]) {
+                if(j>=n || seen[j])continue;
+                seen[j]=true;
+                if(owner[j]==kNoSlot || self(self,owner[j])) {owner[j]=i;mapping[i]=j;return true;}
+            }
+            return false;
+        };
+        if(!place(place,row))return false;
+    }
+    return true;
+}
+
+// Reject any feasible perfect match assigning a DIFFERENT location to
+// a tab. Multiple HWNDs at the same path are equivalent for disk identity.
+bool UnambiguousPaths(CandidateGraph const& edges,ShellWindowLocations const& shell,
+                       std::vector<size_t>& mapping,std::vector<std::wstring>& paths) {
+    if(!PerfectMatch(edges,mapping))return false;
+    paths.clear();
+    for(size_t i=0;i<edges.size();++i) {
+        auto const& path=shell.tabs[mapping[i]].path;
+        for(auto alt:edges[i])if(!SameLocation(path,shell.tabs[alt].path)) {
+            auto alternate=edges;alternate[i]={alt};
+            std::vector<size_t> ignored;
+            if(PerfectMatch(alternate,ignored))return false;
+        }
+        paths.push_back(path);
+    }
+    return true;
+}
+
+TabLocationEvidence ReadTabEvidence(HeaderRecord& record,c::TabView const& tab,NativeVisual const& visual) {
+    TabLocationEvidence e;
+    auto add=[&](winrt::hstring const& str){if(!str.empty())e.names.emplace_back(str.c_str());};
+    if(visual.container) {
+        try {add(x::Automation::AutomationProperties::GetName(visual.container));}catch(...){}
+        try {add(winrt::unbox_value_or<winrt::hstring>(visual.container.Header(),winrt::hstring{}));}catch(...){}
+        try {
+            auto tip=c::ToolTipService::GetToolTip(visual.container);
+            if(auto tool=tip.try_as<c::ToolTip>())tip=tool.Content();
+            auto text=winrt::unbox_value_or<winrt::hstring>(tip,winrt::hstring{});
+            if(!text.empty())e.hint=text.c_str();
+        }catch(...){}
+        if(e.hint.empty())try {
+            auto help=x::Automation::AutomationProperties::GetHelpText(visual.container);
+            if(!help.empty())e.hint=help.c_str();
+        }catch(...){}
+    }
+    if(e.names.empty()) {
+        auto title=MemberName(record,tab,visual.item);
+        if(title!=L"Explorer tab")e.names.push_back(std::move(title));
+    }
+    for(auto const& binding:record.persistBindings)
+        if(binding.item.get()==visual.item){e.known=binding.hwnd;break;}
+    return e;
+}
+
+bool ResolveWindowLocations(HeaderRecord& record,c::TabView const& tab,
+    std::vector<NativeVisual> const& visuals,ShellLocationSnapshot const& snap,
+    std::vector<std::wstring>& paths,ShellWindowLocations const*& window) {
+    if(visuals.empty()||visuals.size()>kMaxSavedTabs)return false;
+    size_t selected=kNoSlot;
+    std::vector<TabLocationEvidence> evidence;
+    auto selectedItem=tab.SelectedItem();
+    for(size_t i=0;i<visuals.size();++i) {
+        if(visuals[i].item==selectedItem)selected=i;
+        evidence.push_back(ReadTabEvidence(record,tab,visuals[i]));
+    }
+    if(selected==kNoSlot)return false;
+    std::vector<ShellWindowLocations const*> candidates;
+    for(auto const& shell:snap.windows) {
+        if(shell.process!=GetCurrentProcessId()||shell.tabs.size()!=visuals.size())continue;
+        if(record.persistRoot && shell.root!=record.persistRoot)continue;
+        if(record.manualRoot && shell.root!=record.manualRoot)continue;
+        if(!record.persistRoot && record.persistInteractionRoot && shell.root!=record.persistInteractionRoot)continue;
+        auto edges=BuildGraph(evidence,shell,selected,false);
+        std::vector<size_t> map;
+        if(PerfectMatch(edges,map))candidates.push_back(&shell);
+    }
+    if(candidates.size()!=1)return false;
+    window=candidates.front();
+    // Observe the exact same selected model item and active native HWND
+    // in two independent Shell snapshots before trusting an active binding.
+    if(record.persistActiveItem.get()!=selectedItem || record.persistActive!=window->active ||
+       record.persistCandidateRoot!=window->root) {
+        record.persistActiveItem=winrt::make_weak(selectedItem);
+        record.persistActive=window->active;record.persistCandidateRoot=window->root;
+        record.persistActiveStable=0;record.persistActiveTick=0;
+    }
+    if(record.persistActiveTick!=snap.tick){record.persistActiveTick=snap.tick;++record.persistActiveStable;}
+    if(record.persistActiveStable<2)return false;
+    record.persistRoot=window->root;
+    auto& bindings=record.persistBindings;
+    bindings.erase(std::remove_if(bindings.begin(),bindings.end(),[&](auto const& b){
+        auto item=b.item.get();
+        return !item || item==selectedItem || b.hwnd==window->active ||
+            std::none_of(visuals.begin(),visuals.end(),[&](auto const& v){return v.item==item;}) ||
+            std::none_of(window->tabs.begin(),window->tabs.end(),[&](auto const& t){return t.hwnd==b.hwnd;});
+    }),bindings.end());
+    bindings.push_back({winrt::make_weak(selectedItem),window->active});
+    bindings.erase(std::remove_if(bindings.begin(),bindings.end(),[&](auto const& b){
+        auto i=std::find_if(visuals.begin(),visuals.end(),[&](auto const& v){return v.item==b.item.get();});
+        auto t=std::find_if(window->tabs.begin(),window->tabs.end(),[&](auto const& x){return x.hwnd==b.hwnd;});
+        return i!=visuals.end() && t!=window->tabs.end() && !NameMatches(evidence[size_t(i-visuals.begin())],*t);
+    }),bindings.end());
+    // Rebuild known handles after assigning the selected item. A stale
+    // binding after a native change may narrow to no candidate; fail open
+    // and retry on a later stable observation instead of guessing.
+    for(size_t i=0;i<visuals.size();++i) {
+        evidence[i].known=nullptr;
+        for(auto const& b:bindings)if(b.item.get()==visuals[i].item) {evidence[i].known=b.hwnd;break;}
+    }
+    auto graph=BuildGraph(evidence,*window,selected,true);
+    std::vector<size_t> mapping;
+    if(!UnambiguousPaths(graph,*window,mapping,paths))return false;
+    // A singleton candidate proves a native HWND mapping; duplicate paths
+    // with indistinguishable HWNDs are deliberately NOT cached as HWNDs.
+    for(size_t i=0;i<graph.size();++i)if(graph[i].size()==1 && i!=selected) {
+        HWND handle=window->tabs[mapping[i]].hwnd;
+        if(std::none_of(bindings.begin(),bindings.end(),[&](auto const& b){return b.item.get()==visuals[i].item||b.hwnd==handle;}))
+            bindings.push_back({winrt::make_weak(visuals[i].item),handle});
+    }
+    return true;
+}
+
+bool ClaimLayout(std::shared_ptr<HeaderRecord> const& state,std::wstring const& id,HWND root) {
+    std::lock_guard<std::mutex> lock(g_persistLock);
+    auto it=g_layoutClaims.find(id);
+    if(it!=g_layoutClaims.end()) {
+        auto owner=it->second.record.lock();
+        if(owner && owner!=state && IsWindow(it->second.root))return false;
+    }
+    g_layoutClaims[id]={state,root};return true;
+}
+void ReleaseClaim(std::shared_ptr<HeaderRecord> const& state,std::wstring const& id) {
+    std::lock_guard<std::mutex> lock(g_persistLock);
+    auto it=g_layoutClaims.find(id);
+    if(it!=g_layoutClaims.end() && it->second.record.lock()==state)g_layoutClaims.erase(it);
+}
+
+SavedLayout CaptureLayout(HeaderRecord const& record,std::vector<NativeVisual> const& visuals,
+                          std::vector<std::wstring> const& paths) {
+    SavedLayout saved; saved.id=record.persistId;
+    for(auto const& g:record.groups)saved.groups.push_back({g.id,g.name,g.color,g.collapsed});
+    for(size_t i=0;i<visuals.size();++i)saved.tabs.push_back({paths[i],visuals[i].groupId});
+    return saved;
+}
+
+void QueueLayoutChange(LayoutChange change) {
+    std::lock_guard<std::mutex> lock(g_persistLock);
+    if(!g_storeReady)return;
+    // One latest update per window, including an explicit ungroup.
+    auto& queue=g_layoutChanges;
+    queue.erase(std::remove_if(queue.begin(),queue.end(),[&](auto const& c){return c.layout.id==change.layout.id;}),queue.end());
+    queue.push_back(std::move(change));
+}
+
+bool ApplySavedLayout(std::shared_ptr<HeaderRecord> const& record,c::TabView const& tab,
+                      std::vector<NativeVisual> const& visuals,SavedLayout const& saved,
+                      RestorePlan const& plan,bool partial) {
+    if(!record->groups.empty()||!plan.valid||plan.mapping.size()!=saved.tabs.size())return false;
+    std::vector<Group> groups;
+    for(auto const& meta:saved.groups)groups.push_back({meta.id,meta.name,meta.color,{},meta.collapsed});
+    size_t matched=0;
+    for(size_t i=0;i<saved.tabs.size();++i) {
+        auto index=plan.mapping[i];
+        if(index==kNoSlot||index>=visuals.size()||!saved.tabs[i].group)continue;
+        auto g=std::find_if(groups.begin(),groups.end(),[&](auto const& x){return x.id==saved.tabs[i].group;});
+        if(g==groups.end())return false;
+        g->members.push_back(winrt::make_weak(visuals[index].item));++matched;
+    }
+    if(!matched && std::any_of(saved.tabs.begin(),saved.tabs.end(),[](auto const& t){return t.group!=0;}))return false;
+    // Claim the complete layout before touching the live model. Partial
+    // restores are a separate copy so missing saved folders are never lost.
+    if(!partial && !ClaimLayout(record,saved.id,record->persistRoot))return false;
+    auto id=partial?NewLayoutId():saved.id;
+    if(id.empty())return false;
+    record->groups=std::move(groups);
+    record->persistId=id;
+    record->nextGroupId=1;
+    for(auto const& g:record->groups)record->nextGroupId=(std::max)(record->nextGroupId,g.id+1);
+    record->persistLastQueued=partial?SavedLayout{}:saved;
+    record->persistPartial=partial;
+    record->persistBaseline={};
+    // Native order is restored using the SAME verified one-item move as
+    // 5B3/5C. Extra tabs are retained in their relative order; no close,
+    // creation or navigation occurs in this reorder operation.
+    std::vector<Inspectable> current,desired;
+    std::vector<bool> used(visuals.size(),false);
+    for(auto const& v:visuals)current.push_back(v.item);
+    size_t first=visuals.size();
+    for(auto i:plan.mapping)if(i!=kNoSlot && i<visuals.size() && !used[i]){used[i]=true;first=(std::min)(first,i);}
+    for(size_t i=0;i<first;++i)if(!used[i])desired.push_back(current[i]);
+    for(auto i:plan.mapping)if(i!=kNoSlot && i<current.size())desired.push_back(current[i]);
+    for(size_t i=first;i<current.size();++i)if(!used[i])desired.push_back(current[i]);
+    if(desired.size()!=current.size())desired=current;
+    auto selected=tab.SelectedItem();
+    auto baseline=MeasureNativeLayout(tab,visuals);
+    bool touched=false,ok=true;unsigned moves=0;
+    try {
+        GroupBatchGuard guard(*record);
+        for(size_t to=0;to<desired.size();++to) {
+            if(current[to]==desired[to])continue;
+            auto found=std::find(current.begin()+to,current.end(),desired[to]);
+            if(found==current.end()||moves>=64||record->nativeAutoDisabled){ok=false;break;}
+            size_t from=size_t(found-current.begin());
+            auto actual=SnapshotTabs(*record,tab);
+            bool exact=actual.size()==current.size() && tab.SelectedItem()==selected;
+            if(exact)for(size_t i=0;i<actual.size();++i)if(actual[i].item!=current[i]){exact=false;break;}
+            if(!exact){ok=false;break;}
+            auto order=IdentityOrder(current.size());ApplyIndexMove(order,{from,to});
+            PendingTabOrder single{record->groups.front().id,from,std::move(order),true};
+            if(!TryApplyContiguousOrder(record,tab,actual,single)){ok=false;break;}
+            touched=true;
+            auto item=current[from];current.erase(current.begin()+from);current.insert(current.begin()+to,item);
+            auto after=SnapshotTabs(*record,tab);
+            exact=after.size()==current.size() && tab.SelectedItem()==selected;
+            if(exact)for(size_t i=0;i<after.size();++i)if(after[i].item!=current[i]){exact=false;break;}
+            if(!exact||record->nativeAutoDisabled){ok=false;break;}++moves;
+        }
+    } catch (...) {
+        ok=false;record->nativeAutoDisabled=true;
+        ETG_LOG(L"ETG persist: native order restore stopped 0x%08X",unsigned(winrt::to_hresult()));
+    }
+    if(touched){record->nativeLayoutBefore=baseline;record->nativeLayoutPending=true;}
+    if(!ok && !partial) {
+        ReleaseClaim(record,saved.id);
+        record->persistId=NewLayoutId();record->persistPartial=true;
+        record->persistLastQueued={};
+    }
+    record->persistStatus=ok?(partial?L"Some saved folders unavailable; original kept":L"Restored saved groups"):L"Groups restored; native order not fully restored";
+    record->chipSignature.clear();
+    ETG_LOG(L"ETG persist: restored groups=%u members=%u moves=%u order=%d partial=%d",
+        unsigned(record->groups.size()),unsigned(matched),moves,int(ok),int(record->persistPartial));
+    ScheduleVisualRefresh(record);return true;
+}
+
+bool SamePaths(std::vector<std::wstring> const& a,std::vector<std::wstring> const& b) {
+    if(a.size()!=b.size())return false;
+    for(size_t i=0;i<a.size();++i)if(!SameLocation(a[i],b[i]))return false;
+    return true;
+}
+
+void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
+    try {
+        if(!GroupsActive()||record->nativeAutoBusy||record->groupBatchBusy||record->nativeOrderProbe||
+            record->nativeOrderProbeReady||record->dragGroup||record->visualPending)return;
+        auto tab=record->tab.get();auto header=record->header.get();
+        if(!tab||!header||!tab.XamlRoot()||tab.TabStripHeader()!=header.as<Inspectable>())return;
+        std::shared_ptr<const ShellLocationSnapshot> snap;
+        std::vector<SavedLayout> saved;
+        bool ready=false;
+        {std::lock_guard<std::mutex> lock(g_persistLock);snap=g_locations;saved=g_savedLayouts;ready=g_storeReady;}
+        if(!ready){record->persistStatus=L"Saved group storage unavailable";return;}
+        if(!snap||!snap->tick||GetTickCount64()-snap->tick>3000)return;
+        if(!record->manualId.empty() && !record->groups.empty()) {
+            // A user created groups while restore was waiting: never replace them.
+            if(record->restoreJob)record->restoreJob->cancelled.store(true);
+            ReleaseClaim(record,record->manualId);
+            record->manualId.clear();record->manualRoot=nullptr;record->restoreJob.reset();
+        }
+        if(record->restoreJob && !record->restoreJob->result.load())return;
+        auto visuals=SnapshotTabs(*record,tab);
+        std::vector<std::wstring> paths;ShellWindowLocations const* window=nullptr;
+        if(!ResolveWindowLocations(*record,tab,visuals,*snap,paths,window)) {
+            record->persistPathStable=0;record->persistPathTick=0;
+            if(record->persistStatus!=L"Waiting for reliable tab locations") {
+                record->persistStatus=L"Waiting for reliable tab locations";
+                ETG_LOG(L"ETG persist: location match deferred (native tabs=%u shell windows=%u)",
+                    unsigned(visuals.size()),unsigned(snap->windows.size()));
+            }
+            if(!record->manualId.empty() && GetTickCount64()>record->manualDeadline) {
+                ReleaseClaim(record,record->manualId);
+                record->manualId.clear();record->manualRoot=nullptr;record->restoreJob.reset();
+                record->persistStatus=L"Saved groups retained; locations could not be verified";
+            }
+            return;
+        }
+        if(!SamePaths(record->persistPaths,paths)) {
+            record->persistPaths=paths;record->persistPathStable=0;record->persistPathTick=0;
+        }
+        if(record->persistPathTick!=snap->tick){record->persistPathTick=snap->tick;++record->persistPathStable;}
+        if(record->persistPathStable<2)return;
+        // Explicit restore: only into the foreground window where the user
+        // chose the action. Select an existing saved layout, reopen only
+        // missing group locations, and wait for real new native items.
+        if(!record->manualId.empty()) {
+            auto found=std::find_if(saved.begin(),saved.end(),[&](auto const& l){return l.id==record->manualId;});
+            if(found==saved.end()||!record->groups.empty()||window->root!=record->manualRoot) {
+                ReleaseClaim(record,record->manualId);
+                record->manualId.clear();record->manualRoot=nullptr;record->restoreJob.reset();return;
+            }
+            auto plan=PlanRestore(*found,paths,true);
+            if(!plan.valid) {
+                record->persistStatus=L"Restore skipped: ambiguous duplicate tabs";
+                ReleaseClaim(record,record->manualId);
+                record->manualId.clear();record->manualRoot=nullptr;record->restoreJob.reset();return;
+            }
+            if(record->restoreJob) {
+                bool partial=record->restoreJob->result.load()!=1||!plan.missing.empty();
+                const bool applied=ApplySavedLayout(record,tab,visuals,*found,plan,partial);
+                if(!applied)record->persistStatus=L"Saved groups retained; restore incomplete";
+                if(!applied||partial)ReleaseClaim(record,found->id);
+                record->manualId.clear();record->manualRoot=nullptr;record->restoreJob.reset();return;
+            }
+            if(plan.missing.empty()) {
+                if(!ApplySavedLayout(record,tab,visuals,*found,plan,false))record->persistStatus=L"Saved layout already in use";
+                record->manualId.clear();record->manualRoot=nullptr;return;
+            }
+            if(plan.missing.size()>32 || !LiveRestoreRoot(window->root)) {
+                record->persistStatus=L"Restore cancelled; window changed or too many missing tabs";
+                record->manualId.clear();record->manualRoot=nullptr;return;
+            }
+            if(!ClaimLayout(record,found->id,window->root)) {
+                record->persistStatus=L"Saved layout already in use";
+                record->manualId.clear();record->manualRoot=nullptr;return;
+            }
+            auto job=std::make_shared<RestoreJob>();job->root=window->root;job->missing=std::move(plan.missing);
+            for(auto const& t:window->tabs){job->expected.push_back(t.hwnd);job->expectedPaths.push_back({t.hwnd,t.path});}
+            record->restoreJob=job;record->manualDeadline=GetTickCount64()+180000;
+            record->persistStatus=L"Restoring missing group tabs...";
+            {std::lock_guard<std::mutex> lock(g_persistLock);g_restoreJobs.push_back(job);}
+            return;
+        }
+        // Auto restore only a uniquely matching COMPLETE saved window;
+        // never open tabs on startup or compete with another identical window.
+        if(record->groups.empty() && record->persistId.empty()) {
+            std::vector<SavedLayout const*> matches;
+            for(auto const& l:saved)if(PlanRestore(l,paths,false).valid)matches.push_back(&l);
+            if(matches.size()==1) {
+                size_t matchingWindows=0;
+                for(auto const& w:snap->windows) {
+                    std::vector<std::wstring> other;for(auto const& t:w.tabs)other.push_back(t.path);
+                    // Shell enumeration order is not native order, so count
+                    // the multiset conservatively via manual occurrence plan.
+                    if(other.size()!=paths.size())continue;
+                    std::vector<bool> used(other.size(),false);bool same=true;
+                    for(auto const& path:paths) {
+                        size_t i=0;for(;i<other.size();++i)if(!used[i]&&SameLocation(path,other[i]))break;
+                        if(i==other.size()){same=false;break;}used[i]=true;
+                    }
+                    if(same)++matchingWindows;
+                }
+                if(matchingWindows==1) {
+                    auto plan=PlanRestore(*matches.front(),paths,false);
+                    ApplySavedLayout(record,tab,visuals,*matches.front(),plan,false);
+                }
+            } else if(matches.size()>1)record->persistStatus=L"Several saved layouts match; choose one manually";
+            else record->persistStatus=saved.empty()?L"Groups will be saved automatically":L"Saved groups available";
+            return;
+        }
+        if(!window||!IsWindow(window->root)||!IsWindowVisible(window->root)||IsIconic(window->root))return;
+        if(record->groups.empty()) {
+            // Only explicit removal of all groups from the still-open
+            // matching window removes its saved layout. Closed windows
+            // never pass the complete live-location checks above.
+            if(!record->persistId.empty()&&!record->persistLastQueued.id.empty()) {
+                SavedLayout gone;gone.id=record->persistId;
+                QueueLayoutChange({gone,true});ReleaseClaim(record,record->persistId);
+                record->persistLastQueued={};record->persistStatus=L"Saved layout removed";
+            }
+            return;
+        }
+        if(record->persistId.empty()) {
+            record->persistId=NewLayoutId();
+            if(record->persistId.empty())return;
+            ClaimLayout(record,record->persistId,window->root);
+        }
+        auto captured=CaptureLayout(*record,visuals,paths);
+        if(!ValidLayout(captured))return;
+        if(record->persistPartial) {
+            if(record->persistBaseline.id.empty()){record->persistBaseline=captured;return;}
+            if(SameLayout(record->persistBaseline,captured))return;
+            record->persistPartial=false;ClaimLayout(record,record->persistId,window->root);
+        }
+        if(!SameLayout(record->persistLastQueued,captured)) {
+            QueueLayoutChange({captured,false});record->persistLastQueued=captured;
+            record->persistStatus=L"Saving groups...";
+        } else if(std::any_of(saved.begin(),saved.end(),[&](auto const& l){return SameLayout(l,captured);}))
+            record->persistStatus=L"Groups saved";
+    }catch(...){ETG_LOG(L"ETG persist: UI snapshot failed 0x%08X",unsigned(winrt::to_hresult()));}
+}
+
+// Called only by the existing diagnostic worker. Jobs and disk I/O never
+// run on a XAML dispatcher; all live identities stay on their owning UI thread.
+void ServicePersistence() noexcept {
+    try {
+        ServiceLayoutStore();
+        std::shared_ptr<RestoreJob> job;
+        {std::lock_guard<std::mutex> lock(g_persistLock);
+            if(!g_restoreJobs.empty()){job=g_restoreJobs.front();g_restoreJobs.erase(g_restoreJobs.begin());}}
+        if(job)RunRestoreJob(job);
+        if(!GroupsActive())return;
+        auto snap=ReadShellLocations();
+        {std::lock_guard<std::mutex> lock(g_persistLock);g_locations=std::move(snap);}
+        std::vector<std::shared_ptr<HeaderRecord>> records;
+        {std::lock_guard<std::mutex> lock(g_headersLock);records=g_headers;}
+        for(auto const& record:records) {
+            if(record->persistTickQueued.exchange(true))continue;
+            std::weak_ptr<HeaderRecord> weak=record;
+            if(!record->queue.TryEnqueue([weak]() noexcept {
+                if(auto state=weak.lock()){state->persistTickQueued.store(false);PersistenceTick(state);}
+            }))record->persistTickQueued.store(false);
+        }
+    }catch(...){ETG_LOG(L"ETG persist: worker failed 0x%08X",unsigned(winrt::to_hresult()));}
+}
+
+void AppendPersistenceMenu(std::shared_ptr<HeaderRecord> const& record,
+    winrt::Windows::Foundation::Collections::IVector<c::MenuFlyoutItemBase> const& items) {
+    std::vector<SavedLayout> saved;
+    std::vector<std::wstring> claimed;
+    {
+        std::lock_guard<std::mutex> lock(g_persistLock);
+        saved=g_savedLayouts;
+        for(auto const& entry:g_layoutClaims)if(IsWindow(entry.second.root) && entry.second.record.lock()!=record)
+            claimed.push_back(entry.first);
+    }
+    c::MenuFlyoutItem status;status.Text(winrt::hstring(record->persistStatus));status.IsEnabled(false);
+    items.Append(status);
+    if(saved.empty())return;
+    c::MenuFlyoutSubItem restore;restore.Text(L"Restore saved groups");
+    restore.Icon(ColorIcon(0));
+    const bool available=record->groups.empty() && record->manualId.empty();
+    for(auto const& layout:saved) {
+        std::wstring name;
+        for(auto const& g:layout.groups) {
+            if(!name.empty())name+=L", ";
+            name+=g.name;
+            if(name.size()>70){name.resize(70);name+=L"...";break;}
+        }
+        size_t grouped=0;for(auto const& t:layout.tabs)if(t.group)++grouped;
+        name+=L" ("+std::to_wstring(grouped)+L" tabs)";
+        const bool free=std::find(claimed.begin(),claimed.end(),layout.id)==claimed.end();
+        restore.Items().Append(ActionItem(name,record,[id=layout.id](auto const& state){
+            if(!state->groups.empty() || !state->manualId.empty())return;
+            auto root=ExplorerOwner(GetForegroundWindow());
+            if(!root){state->persistStatus=L"Restore cancelled: no active Explorer window";return;}
+            state->manualId=id;state->manualRoot=root;state->manualDeadline=GetTickCount64()+180000;
+            state->persistStatus=L"Checking saved group locations...";
+        },available&&free));
+    }
+    restore.IsEnabled(available);
+    items.Append(restore);
+}
+
 void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     if (!GroupsActive() || record->nativeAutoBusy || record->groupBatchBusy || record->nativeOrderProbe || record->dragGroup) return;
     auto tab = record->tab.get();
@@ -3539,8 +4543,13 @@ DWORD WINAPI Worker(void*) noexcept {
                     ETG_LOG(L"ETG XAML: subscribe result=0x%08X", unsigned(hr));
                     if (SUCCEEDED(hr)) {
                         g_advised.store(true);
-                        while (!g_detached.load() &&
-                               WaitForSingleObject(g_stop, 500) == WAIT_TIMEOUT) {}
+                        while (!g_detached.load() && !g_stopping.load()) {
+                            ServicePersistence();
+                            if(WaitForSingleObject(g_stop,750)!=WAIT_TIMEOUT)break;
+                        }
+                        // Flush only already-verified snapshots, never a
+                        // partial set of tabs observed during window closing.
+                        try {ServiceLayoutStore();}catch(...){}
                         g_cleanup.store(service->UnadviseVisualTreeChange(callback.get()));
                     }
                 } else if (!g_stopping.load()) {
@@ -3586,7 +4595,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 5C v0.6.2: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 6 v0.7.0: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -3623,6 +4632,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 5C v0.6.2: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 6 v0.7.0: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
