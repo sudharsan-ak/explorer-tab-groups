@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 6: persistent native Explorer tab groups
-// @version         0.7.1
+// @version         0.7.2
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -16,7 +16,8 @@
 
 Experimental persistent tab grouping. Disable other XAML diagnostics consumers
 (including UWPSpy and File Explorer Styler) before testing.
-Adds a native Groups dropdown to the existing Explorer tab strip.
+Adds a native Groups command to the Explorer command bar, with the original
+tab-strip button as a fallback. Group chips and scroll arrows stay in the tab strip.
 Create named, colored groups from Groups or the native tab context menu.
 Colored group chips and tab accents reflect window-local membership.
 Click a chip to expand or collapse; tabs are hidden, never closed.
@@ -37,10 +38,15 @@ separately from Explorer Tab History, in %LOCALAPPDATA%\ExplorerTabGroups.
 Group labels, membership and native order are saved immediately, even while
 folder identities are being resolved. The saved layout records unresolved
 tabs explicitly; a title alone is never used to reopen a folder.
+Each saved group has its own durable identity. Existing v0.7.0/0.7.1
+window layouts are split into separate saved groups without discarding folders.
 A uniquely matching native window is restored automatically; no tabs are
-opened on startup. Use Groups > Restore saved groups to reopen missing group
-folders explicitly in a window with no groups. Existing tabs are reused,
-unrelated tabs stay open, and ambiguous duplicate/window matches are deferred.
+opened on startup. Use Groups > Saved groups to restore one group or all
+inactive saved groups, including into a window that already has groups.
+Only ungrouped matching tabs are reused; existing groups and unrelated tabs
+are left intact. Ungroup keeps tabs open and the saved group available;
+Delete saved group permanently removes an inactive saved group.
+Ambiguous duplicate/window matches are deferred.
 The selected item stays visible, even when its saved group was collapsed.
 Unresolved or unavailable folders are retained in the original saved layout.
 Equal-width tabs reserve space for the inline group headers where the native
@@ -168,6 +174,8 @@ struct Group {
     unsigned color = 0;
     std::vector<winrt::weak_ref<Inspectable>> members;
     bool collapsed = false;
+    std::wstring savedId{};
+    bool saveDirty=true, savePartial=false;
 };
 
 struct ContextMenuRecord {
@@ -255,9 +263,10 @@ struct SavedLayout {
     std::wstring id;
     std::vector<SavedGroup> groups;
     std::vector<SavedSlot> tabs;
+    std::wstring cohort{}; // exact-window context, not the group identity
 };
-constexpr size_t kMaxLayouts = 64, kMaxSavedTabs = 128, kMaxSavedGroups = 64;
-constexpr size_t kMaxStoreBytes = 4*1024*1024, kMaxLocation = 32768;
+constexpr size_t kMaxLayouts = 512, kMaxSavedTabs = 128, kMaxSavedGroups = 64;
+constexpr size_t kMaxStoreBytes = 16*1024*1024, kMaxLocation = 32768;
 
 bool SameLocation(std::wstring const& a, std::wstring const& b) {
     if (a.empty() || b.empty()) return false;
@@ -270,7 +279,7 @@ bool ValidStoredText(std::wstring const& value,size_t maximum) {
 }
 
 bool ValidLayout(SavedLayout const& value) {
-    if (!ValidStoredText(value.id,64) || value.groups.empty() ||
+    if (!ValidStoredText(value.id,64) || (!value.cohort.empty()&&!ValidStoredText(value.cohort,64)) || value.groups.empty() ||
         value.groups.size()>kMaxSavedGroups || value.tabs.empty() ||
         value.tabs.size()>kMaxSavedTabs) return false;
     std::vector<uint64_t> ids;
@@ -288,7 +297,7 @@ bool ValidLayout(SavedLayout const& value) {
 }
 
 bool SameLayout(SavedLayout const& a, SavedLayout const& b) {
-    if (a.id!=b.id || a.groups.size()!=b.groups.size() || a.tabs.size()!=b.tabs.size()) return false;
+    if (a.id!=b.id || a.cohort!=b.cohort || a.groups.size()!=b.groups.size() || a.tabs.size()!=b.tabs.size()) return false;
     for (size_t i=0;i<a.groups.size();++i) {
         auto const& x=a.groups[i]; auto const& y=b.groups[i];
         if (x.id!=y.id || x.name!=y.name || x.color!=y.color || x.collapsed!=y.collapsed) return false;
@@ -331,12 +340,12 @@ struct LayoutReader {
 
 bool EncodeLayouts(std::vector<SavedLayout> const& values, std::vector<uint8_t>& out) {
     if (values.size()>kMaxLayouts) return false;
-    LayoutWriter w; w.put(0x32475445); w.put(uint32_t(values.size())); // ETG2
+    LayoutWriter w; w.put(0x33475445); w.put(uint32_t(values.size())); // ETG3
     std::vector<std::wstring> ids;
     for (auto const& l:values) {
         if (!ValidLayout(l) || std::find(ids.begin(),ids.end(),l.id)!=ids.end()) return false;
         ids.push_back(l.id);
-        w.str(l.id); w.put(uint32_t(l.groups.size())); w.put(uint32_t(l.tabs.size()));
+        w.str(l.id); w.str(l.cohort); w.put(uint32_t(l.groups.size())); w.put(uint32_t(l.tabs.size()));
         for (auto const& g:l.groups) {
             w.put(uint32_t(g.id)); w.str(g.name); w.put(g.color); w.put(g.collapsed?1:0);
         }
@@ -350,12 +359,12 @@ bool DecodeLayouts(std::vector<uint8_t> const& bytes, std::vector<SavedLayout>& 
     if (bytes.size()>kMaxStoreBytes) return false;
     LayoutReader r{bytes};
     auto magic=r.get();
-    if (magic!=0x31475445 && magic!=0x32475445) return false;
+    if (magic!=0x31475445 && magic!=0x32475445 && magic!=0x33475445) return false;
     auto count=r.get();
     if (!r.ok || count>kMaxLayouts) return false;
     std::vector<SavedLayout> result;
     for (uint32_t i=0;i<count;++i) {
-        SavedLayout l; l.id=r.str(64);
+        SavedLayout l; l.id=r.str(64); if(magic==0x33475445)l.cohort=r.str(64);
         auto groups=r.get(), tabs=r.get();
         if (!r.ok || groups>kMaxSavedGroups || tabs>kMaxSavedTabs) return false;
         for (uint32_t j=0;j<groups;++j) {
@@ -365,7 +374,7 @@ bool DecodeLayouts(std::vector<uint8_t> const& bytes, std::vector<SavedLayout>& 
         }
         for (uint32_t j=0;j<tabs;++j) {
             auto path=r.str(kMaxLocation);auto group=r.get();
-            auto title=magic==0x32475445?r.str(kMaxLocation):std::wstring{};
+            auto title=magic!=0x31475445?r.str(kMaxLocation):std::wstring{};
             l.tabs.push_back({std::move(path),group,std::move(title)});
         }
         if (!r.ok || !ValidLayout(l)) return false;
@@ -374,6 +383,29 @@ bool DecodeLayouts(std::vector<uint8_t> const& bytes, std::vector<SavedLayout>& 
     }
     if (!r.ok || r.pos!=bytes.size()) return false;
     out=std::move(result);return true;
+}
+
+// v1/v2 window layouts are migrated losslessly in memory. The original
+// file is atomically replaced only on the next successful transaction.
+std::vector<SavedLayout> IndependentGroups(std::vector<SavedLayout> const& layouts) {
+    std::vector<SavedLayout> result;
+    for(auto const& old:layouts) {
+        for(auto const& meta:old.groups) {
+            SavedLayout g=old;
+            if(g.cohort.empty())g.cohort=old.id;
+            if(old.groups.size()>1)g.id=old.id+L":"+std::to_wstring(meta.id);
+            g.groups={meta};g.groups.front().id=1;
+            for(auto& slot:g.tabs)slot.group=slot.group==meta.id?1:0;
+            result.push_back(std::move(g));
+        }
+    }
+    return result;
+}
+size_t SavedMemberCount(SavedLayout const& layout) {
+    return std::count_if(layout.tabs.begin(),layout.tabs.end(),[](auto const& t){return t.group!=0;});
+}
+size_t ResolvedMemberCount(SavedLayout const& layout) {
+    return std::count_if(layout.tabs.begin(),layout.tabs.end(),[](auto const& t){return t.group&&!t.location.empty();});
 }
 
 // Each saved occurrence is matched once, in native order. For automatic
@@ -390,7 +422,7 @@ constexpr size_t kNoSlot = size_t(-1);
 
 RestorePlan PlanRestore(SavedLayout const& saved,std::vector<std::wstring> const& live,bool manual) {
     RestorePlan p;
-    if (!ValidLayout(saved) || live.empty() || live.size()>kMaxSavedTabs) return p;
+    if (!ValidLayout(saved) || (!manual&&live.empty()) || live.size()>kMaxSavedTabs) return p;
     if (!manual && (live.size()!=saved.tabs.size() ||
         std::any_of(saved.tabs.begin(),saved.tabs.end(),[](auto const& t){return t.location.empty();}))) return p;
     bool exact=live.size()==saved.tabs.size();
@@ -420,6 +452,22 @@ RestorePlan PlanRestore(SavedLayout const& saved,std::vector<std::wstring> const
     p.valid=true;return p;
 }
 
+RestorePlan PlanIndependentRestore(SavedLayout const& saved,
+        std::vector<std::wstring> const& live,std::vector<uint64_t> const& membership) {
+    if(live.size()!=membership.size()||saved.groups.size()!=1)return {};
+    SavedLayout group=saved;group.tabs.clear();
+    std::vector<size_t> slots,available;
+    std::vector<std::wstring> paths;
+    for(size_t i=0;i<saved.tabs.size();++i)if(saved.tabs[i].group){slots.push_back(i);group.tabs.push_back(saved.tabs[i]);}
+    for(size_t i=0;i<live.size();++i)if(!membership[i]){available.push_back(i);paths.push_back(live[i]);}
+    auto plan=PlanRestore(group,paths,true);
+    if(!plan.valid)return {};
+    std::vector<size_t> mapping(saved.tabs.size(),kNoSlot);
+    for(size_t i=0;i<slots.size();++i)if(plan.mapping[i]!=kNoSlot)mapping[slots[i]]=available[plan.mapping[i]];
+    plan.mapping=std::move(mapping);
+    return plan;
+}
+
 struct RestoreJob;
 struct PersistBinding {winrt::weak_ref<Inspectable> item; HWND hwnd=nullptr;};
 struct PersistLocation {winrt::weak_ref<Inspectable> item; std::wstring title,path;};
@@ -427,6 +475,11 @@ struct PersistLocation {winrt::weak_ref<Inspectable> item; std::wstring title,pa
 struct HeaderRecord {
     winrt::weak_ref<c::TabView> tab;
     winrt::weak_ref<c::DropDownButton> button;
+    winrt::weak_ref<c::CommandBar> commandBar;
+    winrt::weak_ref<c::AppBarButton> commandButton;
+    winrt::event_token commandOpening{};
+    bool commandOpeningRegistered=false;
+    DWORD uiThread=0;
     d::DispatcherQueue queue{nullptr};
     std::vector<Group> groups;
     uint64_t nextGroupId = 1;
@@ -514,12 +567,14 @@ struct HeaderRecord {
     std::vector<PersistBinding> persistBindings;
     std::vector<PersistLocation> persistLocations;
     bool persistDirty=false;
-    bool persistExplicitRemove=false;
+    bool autoRestoreSuppressed=false;
     unsigned persistLastResolved=UINT_MAX;
     std::vector<std::wstring> persistPaths;
-    std::wstring persistId,manualId,persistStatus=L"Groups will be saved automatically";
-    SavedLayout persistLastQueued,persistBaseline;
-    bool persistPartial=false;
+    std::wstring persistWindowId,manualId,persistStatus=L"Groups will be saved automatically";
+    std::vector<std::wstring> manualQueue;
+    std::unordered_map<std::wstring,SavedLayout> persistLast;
+    std::vector<std::wstring> releaseSavedIds;
+    bool restoreNotice=false;
     std::shared_ptr<RestoreJob> restoreJob;
 };
 
@@ -527,6 +582,9 @@ std::mutex g_headersLock;
 std::vector<std::shared_ptr<HeaderRecord>> g_headers;
 std::atomic<unsigned> g_installed{0};
 std::atomic<unsigned> g_removed{0};
+struct ObservedCommandBar {DWORD thread; winrt::weak_ref<c::CommandBar> bar;};
+std::mutex g_commandBarLock;
+std::vector<ObservedCommandBar> g_commandBars;
 
 struct ShellTabLocation {
     HWND hwnd=nullptr;
@@ -584,7 +642,8 @@ std::wstring LayoutStorePath() {
     return base+L"\\layouts-v1.dat";
 }
 
-bool ReadLayouts(std::wstring const& path,std::vector<SavedLayout>& out) {
+bool ReadLayouts(std::wstring const& path,std::vector<SavedLayout>& out,bool& legacy) {
+    legacy=false;
     HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,
         nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file==INVALID_HANDLE_VALUE) {
@@ -597,7 +656,14 @@ bool ReadLayouts(std::wstring const& path,std::vector<SavedLayout>& out) {
         bytes.resize(static_cast<size_t>(size.QuadPart));DWORD n=0;
         ok=ReadFile(file,bytes.data(),DWORD(bytes.size()),&n,nullptr) && n==bytes.size();
     }
-    CloseHandle(file);return ok && DecodeLayouts(bytes,out);
+    CloseHandle(file);if(!ok || !DecodeLayouts(bytes,out))return false;
+    auto independent=IndependentGroups(out);
+    std::vector<std::wstring> ids;
+    for(auto const& group:independent) {
+        if(!ValidLayout(group)||std::find(ids.begin(),ids.end(),group.id)!=ids.end())return false;
+        ids.push_back(group.id);
+    }
+    out=std::move(independent);return true;
 }
 
 bool WriteLayouts(std::wstring const& path,std::vector<SavedLayout> const& values) {
@@ -625,8 +691,8 @@ void ServiceLayoutStore() {
     DWORD held=WaitForSingleObject(mutex,250);
     if(held!=WAIT_OBJECT_0 && held!=WAIT_ABANDONED){CloseHandle(mutex);return;}
     struct Unlock {HANDLE h;~Unlock(){ReleaseMutex(h);CloseHandle(h);}} unlock{mutex};
-    std::vector<SavedLayout> disk;
-    if(!ReadLayouts(path,disk)) {
+    std::vector<SavedLayout> disk;bool legacy=false;
+    if(!ReadLayouts(path,disk,legacy)) {
         std::lock_guard<std::mutex> lock(g_persistLock);
         if(g_storeReady || !g_savedLayouts.empty())ETG_LOG(L"ETG persist: store unreadable; preserving file");
         g_storeReady=false;return;
@@ -647,11 +713,19 @@ void ServiceLayoutStore() {
             else ETG_LOG(L"ETG persist: saved layout capacity reached; existing data retained");
         }
     }
-    if(changed && !WriteLayouts(path,disk)) {
+    // Preserve a rollback copy of the exact old window-layout file before
+    // the first independent-group write. Never overwrite an existing backup.
+    bool backupOK=true;
+    if(changed&&legacy) {
+        auto backup=path+L".pre-v0.7.2.bak";
+        backupOK=CopyFileW(path.c_str(),backup.c_str(),TRUE)!=FALSE;
+        if(!backupOK&&GetLastError()==ERROR_FILE_EXISTS)backupOK=true;
+    }
+    if(changed && (!backupOK||!WriteLayouts(path,disk))) {
         std::lock_guard<std::mutex> lock(g_persistLock);
         // Older pending writes first, so a newer update wins on retry.
         g_layoutChanges.insert(g_layoutChanges.begin(),changes.begin(),changes.end());
-        ETG_LOG(L"ETG persist: write failed; will retry");return;
+        ETG_LOG(L"ETG persist: write or migration backup failed; will retry");return;
     }
     {
         std::lock_guard<std::mutex> lock(g_persistLock);
@@ -941,9 +1015,11 @@ bool HasMember(Group const& group, Inspectable const& item) {
 
 void Unassign(HeaderRecord& record, Inspectable const& item) {
     record.persistDirty=true;
-    for (auto& group : record.groups)
+    for (auto& group : record.groups) {
+        if(HasMember(group,item))group.saveDirty=true;
         group.members.erase(std::remove_if(group.members.begin(), group.members.end(),
             [&](auto const& weak) { return weak.get() == item; }), group.members.end());
+    }
 }
 
 bool Assign(HeaderRecord& record, uint64_t id, Inspectable const& item, bool arrange = true) {
@@ -961,8 +1037,9 @@ bool Assign(HeaderRecord& record, uint64_t id, Inspectable const& item, bool arr
         record.pendingOrderAdded = weak;
     }
     group->members.push_back(weak);
-    record.persistDirty=true;
+    group->saveDirty=true;record.persistDirty=true;record.autoRestoreSuppressed=true;
     for (auto& other : record.groups) if (other.id != id) {
+        if(HasMember(other,item))other.saveDirty=true;
         other.members.erase(std::remove_if(other.members.begin(), other.members.end(),
             [&](auto const& member) { return member.get() == item; }), other.members.end());
     }
@@ -1309,7 +1386,7 @@ void EditGroup(std::shared_ptr<HeaderRecord> record, uint64_t id, HWND owner,
         if (!GroupsActive() || result != IDOK) return;
         if (id) {
             if (auto group = FindGroup(*record, id)) {
-                record->persistDirty=true;
+                record->persistDirty=true;group->saveDirty=true;
                 group->name = std::move(state.name);
                 group->color = state.color;
             }
@@ -1414,10 +1491,13 @@ void BuildGroupActions(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
     appendAction(c::Symbol::ClearSelection, ActionItem(L"Ungroup (keep tabs open)", record,
         [id](auto const& state) {
             auto& groups = state->groups;
+            if(auto group=FindGroup(*state,id);group&&!group->savedId.empty())
+                state->releaseSavedIds.push_back(group->savedId);
+            state->autoRestoreSuppressed=true;
             groups.erase(std::remove_if(groups.begin(), groups.end(),
                 [id](auto const& g) { return g.id == id; }), groups.end());
             state->persistDirty=true;
-            if(groups.empty())state->persistExplicitRemove=true;
+            // Ungroup is a live action, not a permanent saved-group deletion.
         }));
     items.Append(c::MenuFlyoutSeparator());
     // A section label is not a disabled command. Give this one row its
@@ -1795,6 +1875,7 @@ void ApplyNativeDragMembership(HeaderRecord& record, std::vector<NativeVisual>& 
         visuals[newDragged].groupId=decision.group;
     }
     record.persistDirty=true;
+    if(auto g=FindGroup(record,decision.group))g->saveDirty=true;
     ETG_LOG(L"ETG drag: from=%u to=%u old-group=%llu new-group=%llu changed=%d",
         unsigned(oldDragged+1),unsigned(newDragged+1),
         static_cast<unsigned long long>(oldGroup),static_cast<unsigned long long>(decision.group),
@@ -1898,7 +1979,7 @@ void ToggleGroup(std::shared_ptr<HeaderRecord> const& record, uint64_t id) {
     if (!group) return;
     if (group->collapsed) {
         group->collapsed = false;
-        record->persistDirty=true;
+        record->persistDirty=true;group->saveDirty=true;
         ScheduleVisualRefresh(record);
         return;
     }
@@ -1933,7 +2014,7 @@ void ToggleGroup(std::shared_ptr<HeaderRecord> const& record, uint64_t id) {
     group = FindGroup(*record, id);
     if (!group) return;
     group->collapsed = true;
-    record->persistDirty=true;
+    record->persistDirty=true;group->saveDirty=true;
     ScheduleVisualRefresh(record);
 }
 
@@ -3253,6 +3334,7 @@ bool TryApplyGroupBlock(std::shared_ptr<HeaderRecord> const& record,
         if(completed!=plan.moves.size() && touched) record->nativeAutoDisabled=true;
         if(completed==plan.moves.size()) {
             record->persistDirty=true;
+            if(auto moved=FindGroup(*record,group))moved->saveDirty=true;
             // Native tab order remains authoritative; keep the dropdown/fallback
             // group order consistent as well. Empty groups stay at the end.
             auto actual=SnapshotTabs(*record,tab);
@@ -3564,67 +3646,111 @@ void ReleaseClaim(std::shared_ptr<HeaderRecord> const& state,std::wstring const&
     if(it!=g_layoutClaims.end() && it->second.record.lock()==state)g_layoutClaims.erase(it);
 }
 
-SavedLayout CaptureLayout(HeaderRecord& record,c::TabView const& tab,
-                          std::vector<NativeVisual> const& visuals,
-                          std::vector<std::wstring> const& paths) {
-    SavedLayout saved; saved.id=record.persistId;
-    for(auto const& g:record.groups)saved.groups.push_back({g.id,g.name,g.color,g.collapsed});
+bool GroupIsLive(HeaderRecord const& record,std::wstring const& id) {
+    return std::any_of(record.groups.begin(),record.groups.end(),[&](auto const& g){return g.savedId==id;});
+}
+bool GroupClaimed(std::wstring const& id,std::shared_ptr<HeaderRecord> const& self) {
+    std::lock_guard<std::mutex> lock(g_persistLock);
+    auto it=g_layoutClaims.find(id);
+    if(it==g_layoutClaims.end())return false;
+    auto owner=it->second.record.lock();
+    return owner && owner!=self && IsWindow(it->second.root);
+}
+
+SavedLayout CaptureGroupLayout(HeaderRecord& record,c::TabView const& tab,Group const& group,
+                               std::vector<NativeVisual> const& visuals,
+                               std::vector<std::wstring> const& paths) {
+    SavedLayout saved; saved.id=group.savedId;saved.cohort=record.persistWindowId;
+    saved.groups.push_back({1,group.name,group.color,group.collapsed});
     for(size_t i=0;i<visuals.size();++i) {
         auto title=MemberName(record,tab,visuals[i].item);
-        std::wstring path=i<paths.size()?paths[i]:std::wstring{};
-        saved.tabs.push_back({std::move(path),visuals[i].groupId,std::move(title)});
+        auto path=i<paths.size()?paths[i]:std::wstring{};
+        saved.tabs.push_back({std::move(path),visuals[i].groupId==group.id?1ull:0ull,std::move(title)});
     }
     return saved;
 }
 
 void QueueLayoutChange(LayoutChange change) {
     std::lock_guard<std::mutex> lock(g_persistLock);
-    // Even before initial disk load, queue the user action. The worker
-    // merges against the actual file; a corrupt file is never overwritten.
-    // One latest update per window, including an explicit ungroup.
     auto& queue=g_layoutChanges;
     queue.erase(std::remove_if(queue.begin(),queue.end(),[&](auto const& c){return c.layout.id==change.layout.id;}),queue.end());
     queue.push_back(std::move(change));
     if(g_persistWake)SetEvent(g_persistWake);
 }
 
-bool ApplySavedLayout(std::shared_ptr<HeaderRecord> const& record,c::TabView const& tab,
-                      std::vector<NativeVisual> const& visuals,SavedLayout const& saved,
-                      RestorePlan const& plan,bool partial) {
-    if(!record->groups.empty()||!plan.valid||plan.mapping.size()!=saved.tabs.size())return false;
-    std::vector<Group> groups;
-    for(auto const& meta:saved.groups)groups.push_back({meta.id,meta.name,meta.color,{},meta.collapsed});
-    size_t matched=0;
-    for(size_t i=0;i<saved.tabs.size();++i) {
-        auto index=plan.mapping[i];
-        if(index==kNoSlot||index>=visuals.size()||!saved.tabs[i].group)continue;
-        auto g=std::find_if(groups.begin(),groups.end(),[&](auto const& x){return x.id==saved.tabs[i].group;});
-        if(g==groups.end())return false;
-        g->members.push_back(winrt::make_weak(visuals[index].item));++matched;
+struct GroupRestoreEntry {SavedLayout saved; RestorePlan plan; bool partial=false;};
+
+// Prepare all membership and claims before modifying the native model. For
+// a manual restore the plan contains only ungrouped matches. For automatic
+// restore every record shares a verified complete-window context.
+bool ApplyRestoredGroups(std::shared_ptr<HeaderRecord> const& record,c::TabView const& tab,
+                         std::vector<NativeVisual> const& visuals,
+                         std::vector<GroupRestoreEntry> const& entries,bool automatic) {
+    if(entries.empty()||(automatic&&!record->groups.empty()))return false;
+    std::vector<Group> added;
+    std::vector<bool> assigned(visuals.size(),false);
+    std::vector<size_t> ordered;
+    uint64_t next=record->nextGroupId;
+    for(auto const& e:entries) {
+        if(e.saved.groups.size()!=1||!e.plan.valid||e.plan.mapping.size()!=e.saved.tabs.size()||
+           GroupIsLive(*record,e.saved.id))return false;
+        auto const& meta=e.saved.groups.front();
+        Group group{next++,meta.name,meta.color,{},meta.collapsed};
+        group.savedId=e.saved.id;group.saveDirty=false;group.savePartial=e.partial;
+        for(size_t i=0;i<e.saved.tabs.size();++i) {
+            if(!e.saved.tabs[i].group)continue;
+            auto index=e.plan.mapping[i];
+            if(index==kNoSlot)continue;
+            if(index>=visuals.size()||visuals[index].groupId||assigned[index]||!visuals[index].item)return false;
+            assigned[index]=true;
+            group.members.push_back(winrt::make_weak(visuals[index].item));
+            ordered.push_back(index);
+        }
+        if(group.members.empty())return false;
+        added.push_back(std::move(group));
     }
-    if(!matched && std::any_of(saved.tabs.begin(),saved.tabs.end(),[](auto const& t){return t.group!=0;}))return false;
-    // Claim the complete layout before touching the live model. Partial
-    // restores are a separate copy so missing saved folders are never lost.
-    if(!partial && !ClaimLayout(record,saved.id,record->persistRoot))return false;
-    auto id=partial?NewLayoutId():saved.id;
-    if(id.empty())return false;
-    record->groups=std::move(groups);
-    record->persistId=id;
-    record->nextGroupId=1;
-    for(auto const& g:record->groups)record->nextGroupId=(std::max)(record->nextGroupId,g.id+1);
-    record->persistLastQueued=partial?SavedLayout{}:saved;
-    record->persistPartial=partial;
-    record->persistBaseline={};
-    // Native order is restored using the SAME verified one-item move as
-    // 5B3/5C. Extra tabs are retained in their relative order; no close,
-    // creation or navigation occurs in this reorder operation.
+    if(automatic) {
+        ordered=entries.front().plan.mapping;
+        if(ordered.size()!=visuals.size())return false;
+        std::vector<bool> used(visuals.size(),false);
+        for(auto i:ordered){if(i>=visuals.size()||used[i])return false;used[i]=true;}
+        for(auto const& e:entries)if(e.plan.mapping!=ordered)return false;
+    }
+    // Claim each independent group before creating any live membership.
+    std::vector<std::wstring> claimed;
+    for(auto const& e:entries) {
+        if(!ClaimLayout(record,e.saved.id,record->persistRoot)) {
+            for(auto const& id:claimed)ReleaseClaim(record,id);
+            return false;
+        }
+        claimed.push_back(e.saved.id);
+    }
+    const auto newGroupId=added.front().id;
+    if(automatic)record->persistWindowId=entries.front().saved.cohort;
+    record->nextGroupId=next;record->autoRestoreSuppressed=true;
+    for(auto& group:added)record->groups.push_back(std::move(group));
+    for(auto const& e:entries) {
+        record->persistLast[e.saved.id]=e.saved;
+        for(size_t i=0;i<e.saved.tabs.size();++i) {
+            auto index=e.plan.mapping[i];
+            if(index==kNoSlot||index>=visuals.size()||e.saved.tabs[i].location.empty())continue;
+            auto item=visuals[index].item;auto const& path=e.saved.tabs[i].location;
+            auto title=MemberName(*record,tab,item);
+            auto& cache=record->persistLocations;
+            auto existing=std::find_if(cache.begin(),cache.end(),[&](auto const& x){return x.item.get()==item;});
+            if(existing==cache.end())cache.push_back({winrt::make_weak(item),std::move(title),path});
+            else {existing->title=std::move(title);existing->path=path;}
+        }
+    }
+    // Existing native tabs are moved only by the previously verified
+    // one-item vector operation. Non-target tabs retain relative order.
     std::vector<Inspectable> current,desired;
     std::vector<bool> used(visuals.size(),false);
     for(auto const& v:visuals)current.push_back(v.item);
     size_t first=visuals.size();
-    for(auto i:plan.mapping)if(i!=kNoSlot && i<visuals.size() && !used[i]){used[i]=true;first=(std::min)(first,i);}
+    for(auto i:ordered){used[i]=true;first=(std::min)(first,i);}
     for(size_t i=0;i<first;++i)if(!used[i])desired.push_back(current[i]);
-    for(auto i:plan.mapping)if(i!=kNoSlot && i<current.size())desired.push_back(current[i]);
+    for(auto i:ordered)desired.push_back(current[i]);
     for(size_t i=first;i<current.size();++i)if(!used[i])desired.push_back(current[i]);
     if(desired.size()!=current.size())desired=current;
     auto selected=tab.SelectedItem();
@@ -3642,7 +3768,7 @@ bool ApplySavedLayout(std::shared_ptr<HeaderRecord> const& record,c::TabView con
             if(exact)for(size_t i=0;i<actual.size();++i)if(actual[i].item!=current[i]){exact=false;break;}
             if(!exact){ok=false;break;}
             auto order=IdentityOrder(current.size());ApplyIndexMove(order,{from,to});
-            PendingTabOrder single{record->groups.front().id,from,std::move(order),true};
+            PendingTabOrder single{newGroupId,from,std::move(order),true};
             if(!TryApplyContiguousOrder(record,tab,actual,single)){ok=false;break;}
             touched=true;
             auto item=current[from];current.erase(current.begin()+from);current.insert(current.begin()+to,item);
@@ -3651,20 +3777,19 @@ bool ApplySavedLayout(std::shared_ptr<HeaderRecord> const& record,c::TabView con
             if(exact)for(size_t i=0;i<after.size();++i)if(after[i].item!=current[i]){exact=false;break;}
             if(!exact||record->nativeAutoDisabled){ok=false;break;}++moves;
         }
-    } catch (...) {
+    }catch(...) {
         ok=false;record->nativeAutoDisabled=true;
-        ETG_LOG(L"ETG persist: native order restore stopped 0x%08X",unsigned(winrt::to_hresult()));
+        ETG_LOG(L"ETG persist: order restore stopped 0x%08X",unsigned(winrt::to_hresult()));
     }
     if(touched){record->nativeLayoutBefore=baseline;record->nativeLayoutPending=true;}
-    if(!ok && !partial) {
-        ReleaseClaim(record,saved.id);
-        record->persistId=NewLayoutId();record->persistPartial=true;
-        record->persistLastQueued={};
+    bool partial=false;
+    for(auto& group:record->groups)if(std::find(claimed.begin(),claimed.end(),group.savedId)!=claimed.end()){
+        group.savePartial|=!ok;partial|=group.savePartial;
     }
-    record->persistStatus=ok?(partial?L"Some saved folders unavailable; original kept":L"Restored saved groups"):L"Groups restored; native order not fully restored";
-    record->chipSignature.clear();
-    ETG_LOG(L"ETG persist: restored groups=%u members=%u moves=%u order=%d partial=%d",
-        unsigned(record->groups.size()),unsigned(matched),moves,int(ok),int(record->persistPartial));
+    record->persistStatus=ok?(partial?L"Some folders unavailable; saved group retained":L"Restored saved groups"):L"Groups restored; native order not fully restored";
+    record->restoreNotice=partial||!ok;record->chipSignature.clear();
+    ETG_LOG(L"ETG persist: restored independent groups=%u members=%u moves=%u order=%d partial=%d",
+        unsigned(entries.size()),unsigned(std::count(assigned.begin(),assigned.end(),true)),moves,int(ok),int(partial));
     ScheduleVisualRefresh(record);return true;
 }
 
@@ -3790,77 +3915,124 @@ std::vector<std::wstring> ObserveGroupLocations(HeaderRecord& record,c::TabView 
 }
 
 bool SameMembershipShape(SavedLayout const& a,SavedLayout const& b) {
-    if(a.groups.size()!=b.groups.size()||a.tabs.size()!=b.tabs.size())return false;
-    for(size_t i=0;i<a.groups.size();++i)if(a.groups[i].id!=b.groups[i].id)return false;
+    if(a.tabs.size()!=b.tabs.size())return false;
     for(size_t i=0;i<a.tabs.size();++i)if(a.tabs[i].group!=b.tabs[i].group)return false;
     return true;
 }
+
 void SaveLiveGroups(std::shared_ptr<HeaderRecord> const& record,c::TabView const& tab,
                     std::vector<NativeVisual> const& visuals) noexcept {
     try {
         if(!GroupsActive()||!tab.XamlRoot()||record->nativeAutoBusy||
            record->groupBatchBusy||record->nativeOrderProbe||record->dragGroup)return;
-        if(record->groups.empty()) {
-            // Only the explicit Ungroup action may erase the saved layout.
-            // Window close/recycled native containers cannot do so.
-            if(record->persistExplicitRemove && !record->persistId.empty()) {
-                SavedLayout gone;gone.id=record->persistId;
-                QueueLayoutChange({gone,true});ReleaseClaim(record,record->persistId);
-                record->persistLastQueued={};record->persistStatus=L"Saved layout removed";
-                record->persistExplicitRemove=false;record->persistDirty=false;
-            }
-            return;
-        }
+        // Ungroup releases ownership but retains the independent saved record.
+        for(auto const& id:record->releaseSavedIds){ReleaseClaim(record,id);record->persistLast.erase(id);}
+        record->releaseSavedIds.clear();
+        if(record->groups.empty()){record->persistDirty=false;return;}
         if(visuals.empty())return;
         std::shared_ptr<const ShellLocationSnapshot> snap;
-        std::vector<SavedLayout> disk;
         bool ready=false;
-        {std::lock_guard<std::mutex> lock(g_persistLock);snap=g_locations;disk=g_savedLayouts;ready=g_storeReady;}
+        {std::lock_guard<std::mutex> lock(g_persistLock);snap=g_locations;ready=g_storeReady;}
         bool complete=false;
         auto paths=ObserveGroupLocations(*record,tab,visuals,snap,complete);
-        if(record->persistId.empty()) {
-            record->persistId=NewLayoutId();if(record->persistId.empty())return;
-            ClaimLayout(record,record->persistId,record->persistRoot);
-        }
-        auto saved=CaptureLayout(*record,tab,visuals,paths);
-        if(!ValidLayout(saved))return;
-        size_t members=0,resolved=0;
-        for(auto const& t:saved.tabs)if(t.group){++members;if(!t.location.empty())++resolved;}
-        if(record->persistLastResolved!=resolved) {
-            record->persistLastResolved=unsigned(resolved);
-            ETG_LOG(L"ETG persist: group folders resolved=%u/%u native=%u complete=%d",
-                unsigned(resolved),unsigned(members),unsigned(visuals.size()),int(complete));
-        }
-        if(record->persistPartial) {
-            if(record->persistBaseline.id.empty()){record->persistBaseline=saved;record->persistDirty=false;return;}
-            if(!record->persistDirty)return; // preserve original missing folders unless user edits
-            record->persistPartial=false;
-            ClaimLayout(record,record->persistId,record->persistRoot);
-        }
-        // Explicit changes are captured immediately. Background structural
-        // changes (native close/open) need two complete, matching snapshots
-        // so window teardown cannot replace a saved layout with half a window.
-        bool structural=record->persistLastQueued.id.empty()||!SameMembershipShape(record->persistLastQueued,saved);
-        if(structural && !record->persistDirty && !record->persistLastQueued.id.empty()) {
-            if(!complete){record->persistPathStable=0;return;}
-            if(!SamePaths(record->persistPaths,paths)){record->persistPaths=paths;record->persistPathStable=0;record->persistPathTick=0;}
+        if(record->persistWindowId.empty())record->persistWindowId=NewLayoutId();
+        if(record->persistWindowId.empty())return;
+        // Closing a whole native window can produce transient partial tab
+        // collections. Background structural changes require two complete
+        // snapshots; explicit membership changes are captured immediately.
+        if(complete) {
+            if(!SamePaths(record->persistPaths,paths)){
+                record->persistPaths=paths;record->persistPathStable=0;record->persistPathTick=0;
+            }
             if(snap&&record->persistPathTick!=snap->tick){record->persistPathTick=snap->tick;++record->persistPathStable;}
-            if(record->persistPathStable<2)return;
+        } else record->persistPathStable=0;
+        unsigned resolved=0,members=0;bool queued=false;
+        std::vector<uint64_t> closed;
+        for(auto& group:record->groups) {
+            if(group.savePartial&&!group.saveDirty) {
+                if(group.members.empty()&&complete&&record->persistPathStable>=2) {
+                    ReleaseClaim(record,group.savedId);record->persistLast.erase(group.savedId);closed.push_back(group.id);
+                }
+                continue;
+            }
+            // An explicit edit of a partially restored group creates an
+            // independent copy. Never overwrite missing/unavailable saved tabs.
+            if(group.savePartial&&group.saveDirty) {
+                auto fresh=NewLayoutId();if(fresh.empty())continue;
+                ReleaseClaim(record,group.savedId);record->persistLast.erase(group.savedId);
+                group.savedId=std::move(fresh);group.savePartial=false;
+            }
+            if(group.savedId.empty())group.savedId=NewLayoutId();
+            if(group.savedId.empty()||!ClaimLayout(record,group.savedId,record->persistRoot))continue;
+            auto saved=CaptureGroupLayout(*record,tab,group,visuals,paths);
+            if(!ValidLayout(saved))continue;
+            auto it=record->persistLast.find(group.savedId);
+            auto count=SavedMemberCount(saved);
+            auto known=ResolvedMemberCount(saved);
+            // The last native member closing makes the saved group dormant.
+            // The explicit Remove tab action, however, may leave an empty group.
+            if(!count&&!group.saveDirty&&it!=record->persistLast.end()&&SavedMemberCount(it->second)) {
+                if(complete&&record->persistPathStable>=2) {
+                    ReleaseClaim(record,group.savedId);record->persistLast.erase(it);closed.push_back(group.id);
+                }
+                continue;
+            }
+            members+=unsigned(count);resolved+=unsigned(known);
+            bool structural=it==record->persistLast.end()||!SameMembershipShape(it->second,saved);
+            if(structural&&!group.saveDirty&&it!=record->persistLast.end()&&(!complete||record->persistPathStable<2))continue;
+            if(it==record->persistLast.end()||!SameLayout(it->second,saved)) {
+                if(group.saveDirty)record->restoreNotice=false;
+                QueueLayoutChange({saved,false});record->persistLast[group.savedId]=saved;queued=true;
+                ETG_LOG(L"ETG persist: queued independent group=%ls members=%u resolved=%u",
+                    group.name.c_str(),unsigned(count),unsigned(known));
+            }
+            group.saveDirty=false;
         }
-        if(!SameLayout(record->persistLastQueued,saved)) {
-            QueueLayoutChange({saved,false});
-            record->persistLastQueued=saved;
-            record->persistStatus=L"Saving groups...";
-            ETG_LOG(L"ETG persist: queued groups=%u members=%u resolved=%u",
-                unsigned(saved.groups.size()),unsigned(members),unsigned(resolved));
+        if(!closed.empty()) {
+            auto& groups=record->groups;
+            groups.erase(std::remove_if(groups.begin(),groups.end(),[&](auto const& g){
+                return std::find(closed.begin(),closed.end(),g.id)!=closed.end();
+            }),groups.end());record->chipSignature.clear();ScheduleVisualRefresh(record);
         }
-        record->persistDirty=false;record->persistExplicitRemove=false;
-        if(std::any_of(disk.begin(),disk.end(),[&](auto const& l){return SameLayout(l,saved);})) {
-            record->persistStatus=L"Groups saved";
-            if(resolved<members)record->persistStatus+=L" ("+std::to_wstring(resolved)+L"/"+std::to_wstring(members)+L" folders ready)";
-        } else if(!ready)record->persistStatus=L"Groups queued; checking local storage";
-    }catch(...){ETG_LOG(L"ETG persist: saving live group failed 0x%08X",unsigned(winrt::to_hresult()));}
+        if(record->persistLastResolved!=resolved) {
+            record->persistLastResolved=resolved;
+            ETG_LOG(L"ETG persist: group folders resolved=%u/%u native=%u complete=%d",
+                resolved,members,unsigned(visuals.size()),int(complete));
+        }
+        record->persistDirty=std::any_of(record->groups.begin(),record->groups.end(),[](auto const& g){return g.saveDirty;});
+        if(queued)record->persistStatus=ready?L"Saving groups...":L"Groups queued; checking local storage";
+    }catch(...){ETG_LOG(L"ETG persist: saving groups failed 0x%08X",unsigned(winrt::to_hresult()));}
 }
+
+void FinishManualRestore(std::shared_ptr<HeaderRecord> const& record,bool applied,bool stopAll=false) {
+    if(!applied&&!record->manualId.empty())ReleaseClaim(record,record->manualId);
+    if(record->restoreJob&&!record->restoreJob->result.load())record->restoreJob->cancelled.store(true);
+    record->restoreJob.reset();record->manualId.clear();
+    if(stopAll)record->manualQueue.clear();
+    if(record->manualQueue.empty()){record->manualRoot=nullptr;return;}
+    record->manualId=record->manualQueue.front();record->manualQueue.erase(record->manualQueue.begin());
+    record->manualDeadline=GetTickCount64()+180000;
+    record->persistPathStable=0;record->persistPathTick=0;
+}
+
+void StartGroupRestore(std::shared_ptr<HeaderRecord> const& record,std::vector<std::wstring> ids) {
+    if(!record->manualId.empty()||ids.empty())return;
+    auto root=ExplorerOwner(GetForegroundWindow());
+    if(!root)return;
+    ids.erase(std::remove_if(ids.begin(),ids.end(),[&](auto const& id){
+        return GroupIsLive(*record,id)||GroupClaimed(id,record);
+    }),ids.end());
+    if(ids.empty())return;
+    record->autoRestoreSuppressed=true;record->restoreNotice=false;
+    record->manualRoot=root;record->persistInteractionRoot=root;
+    record->manualQueue=std::move(ids);
+    record->manualId=record->manualQueue.front();record->manualQueue.erase(record->manualQueue.begin());
+    record->manualDeadline=GetTickCount64()+180000;
+    record->persistStatus=L"Checking saved group locations...";
+    record->persistPathStable=0;record->persistPathTick=0;
+}
+
+void RefreshCommandBar(std::shared_ptr<HeaderRecord> const& record) noexcept;
 
 void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
     try {
@@ -3868,24 +4040,29 @@ void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
             record->nativeOrderProbeReady||record->dragGroup||record->visualPending)return;
         auto tab=record->tab.get();auto header=record->header.get();
         if(!tab||!header||!tab.XamlRoot()||tab.TabStripHeader()!=header.as<Inspectable>())return;
+        RefreshCommandBar(record);
+        PruneGroups(*record,tab);
+        auto visuals=SnapshotTabs(*record,tab);
+        // Never replace or resave unrelated groups while restoring one.
+        if(record->manualId.empty())SaveLiveGroups(record,tab,visuals);
+        else if(record->persistDirty) {
+            // Explicit user edits during a manual restore cancel further
+            // reopening rather than assigning a competing set of tabs.
+            record->persistStatus=L"Restore paused: groups changed";record->restoreNotice=true;
+            FinishManualRestore(record,false,true);SaveLiveGroups(record,tab,visuals);return;
+        }
+        if(record->manualId.empty()&&(!record->groups.empty()||record->autoRestoreSuppressed))return;
         std::shared_ptr<const ShellLocationSnapshot> snap;
         std::vector<SavedLayout> saved;
         bool ready=false;
         {std::lock_guard<std::mutex> lock(g_persistLock);snap=g_locations;saved=g_savedLayouts;ready=g_storeReady;}
-        if(!record->manualId.empty() && !record->groups.empty()) {
-            // A user created groups while restore was waiting: never replace them.
-            if(record->restoreJob)record->restoreJob->cancelled.store(true);
-            ReleaseClaim(record,record->manualId);
-            record->manualId.clear();record->manualRoot=nullptr;record->restoreJob.reset();
-        }
-        if(!record->groups.empty()||record->persistExplicitRemove) {
-            SaveLiveGroups(record,tab,SnapshotTabs(*record,tab));
-            return;
-        }
         if(!ready){record->persistStatus=L"Saved group storage unavailable";return;}
+        if(!record->manualId.empty()&&GetTickCount64()>record->manualDeadline) {
+            record->persistStatus=L"Saved groups retained; locations could not be verified";record->restoreNotice=true;
+            FinishManualRestore(record,false,true);return;
+        }
         if(!snap||!snap->tick||GetTickCount64()-snap->tick>3000)return;
-        if(record->restoreJob && !record->restoreJob->result.load())return;
-        auto visuals=SnapshotTabs(*record,tab);
+        if(record->restoreJob&&!record->restoreJob->result.load())return;
         std::vector<std::wstring> paths;ShellWindowLocations const* window=nullptr;
         if(!ResolveWindowLocations(*record,tab,visuals,*snap,paths,window)) {
             record->persistPathStable=0;record->persistPathTick=0;
@@ -3894,51 +4071,40 @@ void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
                 ETG_LOG(L"ETG persist: location match deferred (native tabs=%u shell windows=%u)",
                     unsigned(visuals.size()),unsigned(snap->windows.size()));
             }
-            if(!record->manualId.empty() && GetTickCount64()>record->manualDeadline) {
-                ReleaseClaim(record,record->manualId);
-                record->manualId.clear();record->manualRoot=nullptr;record->restoreJob.reset();
-                record->persistStatus=L"Saved groups retained; locations could not be verified";
-            }
             return;
         }
-        if(!SamePaths(record->persistPaths,paths)) {
+        if(!SamePaths(record->persistPaths,paths)){
             record->persistPaths=paths;record->persistPathStable=0;record->persistPathTick=0;
         }
         if(record->persistPathTick!=snap->tick){record->persistPathTick=snap->tick;++record->persistPathStable;}
         if(record->persistPathStable<2)return;
-        // Explicit restore: only into the foreground window where the user
-        // chose the action. Select an existing saved layout, reopen only
-        // missing group locations, and wait for real new native items.
         if(!record->manualId.empty()) {
             auto found=std::find_if(saved.begin(),saved.end(),[&](auto const& l){return l.id==record->manualId;});
-            if(found==saved.end()||!record->groups.empty()||window->root!=record->manualRoot) {
-                ReleaseClaim(record,record->manualId);
-                record->manualId.clear();record->manualRoot=nullptr;record->restoreJob.reset();return;
+            if(found==saved.end()||window->root!=record->manualRoot||GroupIsLive(*record,record->manualId)||
+               GroupClaimed(record->manualId,record)) {
+                record->persistStatus=L"Saved group unavailable or already open";
+                FinishManualRestore(record,false);return;
             }
-            auto plan=PlanRestore(*found,paths,true);
+            if(!LiveRestoreRoot(window->root)){
+                record->persistStatus=L"Restore stopped: Explorer window changed";record->restoreNotice=true;
+                FinishManualRestore(record,false,true);return;
+            }
+            std::vector<uint64_t> membership;for(auto const& v:visuals)membership.push_back(v.groupId);
+            auto plan=PlanIndependentRestore(*found,paths,membership);
             if(!plan.valid) {
-                record->persistStatus=L"Restore skipped: ambiguous duplicate tabs";
-                ReleaseClaim(record,record->manualId);
-                record->manualId.clear();record->manualRoot=nullptr;record->restoreJob.reset();return;
+                record->persistStatus=L"Restore skipped: ambiguous duplicate tabs";record->restoreNotice=true;
+                FinishManualRestore(record,false,true);return;
             }
-            if(record->restoreJob) {
-                bool partial=record->restoreJob->result.load()!=1||!plan.missing.empty()||plan.unresolved!=0;
-                const bool applied=ApplySavedLayout(record,tab,visuals,*found,plan,partial);
-                if(!applied)record->persistStatus=L"Saved groups retained; restore incomplete";
-                if(!applied||partial)ReleaseClaim(record,found->id);
-                record->manualId.clear();record->manualRoot=nullptr;record->restoreJob.reset();return;
+            if(record->restoreJob||plan.missing.empty()) {
+                bool partial=plan.unresolved||!plan.missing.empty()||
+                    (record->restoreJob&&record->restoreJob->result.load()!=1);
+                const bool applied=ApplyRestoredGroups(record,tab,visuals,{{*found,plan,partial}},false);
+                if(!applied){record->persistStatus=L"Saved group retained; restore incomplete";record->restoreNotice=true;}
+                FinishManualRestore(record,applied,!applied);return;
             }
-            if(plan.missing.empty()) {
-                if(!ApplySavedLayout(record,tab,visuals,*found,plan,plan.unresolved!=0))record->persistStatus=L"Saved layout unavailable or already in use";
-                record->manualId.clear();record->manualRoot=nullptr;return;
-            }
-            if(plan.missing.size()>32 || !LiveRestoreRoot(window->root)) {
-                record->persistStatus=L"Restore cancelled; window changed or too many missing tabs";
-                record->manualId.clear();record->manualRoot=nullptr;return;
-            }
-            if(!ClaimLayout(record,found->id,window->root)) {
-                record->persistStatus=L"Saved layout already in use";
-                record->manualId.clear();record->manualRoot=nullptr;return;
+            if(plan.missing.size()>32||!ClaimLayout(record,found->id,window->root)) {
+                record->persistStatus=L"Restore cancelled; too many missing tabs or group in use";record->restoreNotice=true;
+                FinishManualRestore(record,false,true);return;
             }
             auto job=std::make_shared<RestoreJob>();job->root=window->root;job->missing=std::move(plan.missing);
             for(auto const& t:window->tabs){job->expected.push_back(t.hwnd);job->expectedPaths.push_back({t.hwnd,t.path});}
@@ -3947,36 +4113,34 @@ void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
             {std::lock_guard<std::mutex> lock(g_persistLock);g_restoreJobs.push_back(job);}
             return;
         }
-        // Auto restore only a uniquely matching COMPLETE saved window;
-        // never open tabs on startup or compete with another identical window.
-        if(record->groups.empty() && record->persistId.empty()) {
-            std::vector<SavedLayout const*> matches;
-            for(auto const& l:saved)if(PlanRestore(l,paths,false).valid)matches.push_back(&l);
-            if(matches.size()==1) {
-                size_t matchingWindows=0;
-                for(auto const& w:snap->windows) {
-                    std::vector<std::wstring> other;for(auto const& t:w.tabs)other.push_back(t.path);
-                    // Shell enumeration order is not native order, so count
-                    // the multiset conservatively via manual occurrence plan.
-                    if(other.size()!=paths.size())continue;
-                    std::vector<bool> used(other.size(),false);bool same=true;
-                    for(auto const& path:paths) {
-                        size_t i=0;for(;i<other.size();++i)if(!used[i]&&SameLocation(path,other[i]))break;
-                        if(i==other.size()){same=false;break;}used[i]=true;
-                    }
-                    if(same)++matchingWindows;
-                }
-                if(matchingWindows==1) {
-                    auto plan=PlanRestore(*matches.front(),paths,false);
-                    ApplySavedLayout(record,tab,visuals,*matches.front(),plan,false);
-                }
-            } else if(matches.size()>1)record->persistStatus=L"Several saved layouts match; choose one manually";
-            else record->persistStatus=saved.empty()?L"Groups will be saved automatically":L"Saved groups available";
-            return;
+        // Auto restore only a unique complete-window/cohort match. The
+        // independent records must agree on the full order and never overlap.
+        std::vector<GroupRestoreEntry> matches;
+        std::wstring cohort;bool ambiguous=false;
+        for(auto const& l:saved) {
+            if(!SavedMemberCount(l))continue;
+            auto plan=PlanRestore(l,paths,false);
+            if(!plan.valid)continue;
+            if(cohort.empty())cohort=l.cohort;
+            if(cohort!=l.cohort||GroupClaimed(l.id,record)){ambiguous=true;break;}
+            matches.push_back({l,std::move(plan),false});
         }
-        // Live group saving is independent of complete-window matching.
-        // It is handled before this restore-only portion of the tick.
-
+        if(!matches.empty()&&!ambiguous) {
+            size_t matchingWindows=0;
+            for(auto const& w:snap->windows) {
+                if(w.tabs.size()!=paths.size())continue;
+                std::vector<bool> used(w.tabs.size(),false);bool same=true;
+                for(auto const& path:paths) {
+                    size_t i=0;for(;i<w.tabs.size();++i)if(!used[i]&&SameLocation(path,w.tabs[i].path))break;
+                    if(i==w.tabs.size()){same=false;break;}used[i]=true;
+                }
+                if(same)++matchingWindows;
+            }
+            if(matchingWindows==1&&ApplyRestoredGroups(record,tab,visuals,matches,true))return;
+            ambiguous=true;
+        }
+        record->persistStatus=ambiguous?L"Several saved groups match; choose manually":
+            (saved.empty()?L"Groups will be saved automatically":L"Saved groups available");
     }catch(...){ETG_LOG(L"ETG persist: UI snapshot failed 0x%08X",unsigned(winrt::to_hresult()));}
 }
 
@@ -4037,65 +4201,219 @@ DWORD WINAPI LayoutStoreWorker(void*) noexcept {
 
 void AppendPersistenceMenu(std::shared_ptr<HeaderRecord> const& record,
     winrt::Windows::Foundation::Collections::IVector<c::MenuFlyoutItemBase> const& items) {
-    std::vector<SavedLayout> saved;
+    std::vector<SavedLayout> saved,committed;
     std::vector<std::wstring> claimed;
-    bool committed=false;
     {
         std::lock_guard<std::mutex> lock(g_persistLock);
-        saved=g_savedLayouts;
-        committed=std::any_of(saved.begin(),saved.end(),[&](auto const& l){return SameLayout(l,record->persistLastQueued);});
+        committed=g_savedLayouts;saved=committed;
         for(auto const& change:g_layoutChanges) {
             auto it=std::find_if(saved.begin(),saved.end(),[&](auto const& l){return l.id==change.layout.id;});
             if(change.remove){if(it!=saved.end())saved.erase(it);}
             else if(it!=saved.end())*it=change.layout;
             else saved.push_back(change.layout);
         }
-        for(auto const& entry:g_layoutClaims)if(IsWindow(entry.second.root) && entry.second.record.lock()!=record)
+        for(auto const& entry:g_layoutClaims)if(IsWindow(entry.second.root)&&entry.second.record.lock()!=record)
             claimed.push_back(entry.first);
     }
     auto displayStatus=record->persistStatus;
-    if(!record->groups.empty()&&!record->persistLastQueued.id.empty()&&!record->persistPartial) {
-        auto const& live=record->persistLastQueued;
-        // A write may be in flight; show the just-captured layout even
-        // before it becomes visible in the committed disk snapshot.
+    bool allCommitted=true,anyLive=false;size_t members=0,resolved=0;
+    for(auto const& group:record->groups) {
+        auto cached=record->persistLast.find(group.savedId);
+        if(cached==record->persistLast.end()){allCommitted=false;continue;}
+        auto const& live=cached->second;anyLive=true;
         auto it=std::find_if(saved.begin(),saved.end(),[&](auto const& l){return l.id==live.id;});
         if(it==saved.end())saved.push_back(live);else *it=live;
-        if(committed) {
-            size_t members=0,resolved=0;
-            for(auto const& t:live.tabs)if(t.group){++members;if(!t.location.empty())++resolved;}
+        allCommitted&=std::any_of(committed.begin(),committed.end(),[&](auto const& l){return SameLayout(l,live);});
+        members+=SavedMemberCount(live);resolved+=ResolvedMemberCount(live);
+    }
+    if(!record->groups.empty()&&record->manualId.empty()&&!record->restoreNotice) {
+        if(anyLive&&allCommitted) {
             displayStatus=L"Groups saved";
             if(resolved<members)displayStatus+=L" ("+std::to_wstring(resolved)+L"/"+std::to_wstring(members)+L" folders ready)";
-        }
-    }
-    c::MenuFlyoutItem status;status.Text(winrt::hstring(displayStatus));status.IsEnabled(false);
-    items.Append(status);
+        } else displayStatus=L"Saving groups...";
+    } else if(record->groups.empty()&&record->manualId.empty()&&!record->restoreNotice&&!saved.empty())
+        displayStatus=L"Saved groups available";
+    c::MenuFlyoutItem status;status.Text(winrt::hstring(displayStatus));status.IsEnabled(false);items.Append(status);
     if(saved.empty())return;
-    c::MenuFlyoutSubItem restore;restore.Text(L"Restore saved groups");
-    restore.Icon(ColorIcon(0));
-    const bool available=record->groups.empty() && record->manualId.empty();
+
+    // Keep the native group order within each saved window cohort, including
+    // when groups were dragged after they were created.
+    std::vector<std::wstring> cohorts;
+    for(auto const& layout:saved)if(std::find(cohorts.begin(),cohorts.end(),layout.cohort)==cohorts.end())cohorts.push_back(layout.cohort);
+    auto order=[&](SavedLayout const& l){
+        size_t cohort=size_t(std::find(cohorts.begin(),cohorts.end(),l.cohort)-cohorts.begin());
+        size_t slot=size_t(std::find_if(l.tabs.begin(),l.tabs.end(),[](auto const& t){return t.group!=0;})-l.tabs.begin());
+        return std::make_pair(cohort,slot);
+    };
+    std::stable_sort(saved.begin(),saved.end(),[&](auto const& a,auto const& b){return order(a)<order(b);});
+
+    c::MenuFlyoutSubItem menu;menu.Text(L"Saved groups");
+    auto folder=c::SymbolIcon();folder.Symbol(c::Symbol::Folder);menu.Icon(folder);
+    std::vector<std::wstring> restoreAll;
+    struct Entry {SavedLayout const* layout;bool active,here,ready;};
+    std::vector<Entry> entries;
     for(auto const& layout:saved) {
-        std::wstring name;
-        for(auto const& g:layout.groups) {
-            if(!name.empty())name+=L", ";
-            name+=g.name;
-            if(name.size()>70){name.resize(70);name+=L"...";break;}
-        }
-        size_t grouped=0;for(auto const& t:layout.tabs)if(t.group)++grouped;
-        size_t resolved=0;for(auto const& t:layout.tabs)if(t.group&&!t.location.empty())++resolved;
-        name+=L" ("+std::to_wstring(grouped)+L" tabs";
-        if(resolved!=grouped)name+=L", "+std::to_wstring(resolved)+L" ready";
-        name+=L")";
-        const bool free=std::find(claimed.begin(),claimed.end(),layout.id)==claimed.end();
-        restore.Items().Append(ActionItem(name,record,[id=layout.id](auto const& state){
-            if(!state->groups.empty() || !state->manualId.empty())return;
-            auto root=ExplorerOwner(GetForegroundWindow());
-            if(!root){state->persistStatus=L"Restore cancelled: no active Explorer window";return;}
-            state->manualId=id;state->manualRoot=root;state->manualDeadline=GetTickCount64()+180000;
-            state->persistStatus=L"Checking saved group locations...";
-        },available&&free&&resolved!=0));
+        if(layout.groups.size()!=1)continue;
+        bool here=GroupIsLive(*record,layout.id);
+        bool active=here||std::find(claimed.begin(),claimed.end(),layout.id)!=claimed.end();
+        bool ready=ResolvedMemberCount(layout)!=0;
+        if(!active&&ready)restoreAll.push_back(layout.id);
+        entries.push_back({&layout,active,here,ready});
     }
-    restore.IsEnabled(available);
-    items.Append(restore);
+    const bool idle=record->manualId.empty();
+    menu.Items().Append(ActionItem(L"Restore all groups",record,[ids=restoreAll](auto const& state){
+        StartGroupRestore(state,ids);
+    },idle&&!restoreAll.empty()));
+    menu.Items().Append(c::MenuFlyoutSeparator());
+    for(auto const& entry:entries) {
+        auto const& l=*entry.layout;
+        auto const& g=l.groups.front();
+        size_t grouped=SavedMemberCount(l),known=ResolvedMemberCount(l);
+        std::wstring text=g.name+L" ("+std::to_wstring(grouped)+L" tabs";
+        if(known!=grouped)text+=L", "+std::to_wstring(known)+L" ready";
+        text+=L")";
+        if(entry.here)text+=L" \u2713";
+        else if(entry.active)text+=L" - open";
+        c::MenuFlyoutSubItem sub;sub.Text(winrt::hstring(text));sub.Icon(ColorIcon(g.color));
+        sub.Items().Append(ActionItem(L"Restore group",record,[id=l.id](auto const& state){
+            StartGroupRestore(state,{id});
+        },idle&&!entry.active&&entry.ready));
+        sub.Items().Append(ActionItem(L"Delete saved group...",record,[id=l.id,name=g.name](auto const& state){
+            if(!state->manualId.empty()||GroupIsLive(*state,id)||GroupClaimed(id,state))return;
+            auto owner=ExplorerOwner(GetForegroundWindow());if(!owner)return;
+            auto prompt=L"Permanently delete the saved group \""+name+L"\"?\nThis will not close any Explorer tabs.";
+            if(MessageBoxW(owner,prompt.c_str(),L"Delete saved group",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return;
+            if(!GroupsActive()||GroupIsLive(*state,id)||GroupClaimed(id,state))return;
+            SavedLayout gone;gone.id=id;QueueLayoutChange({gone,true});
+            state->autoRestoreSuppressed=true;state->restoreNotice=false;
+            state->persistStatus=L"Saved group deleted";
+        },idle&&!entry.active));
+        menu.Items().Append(sub);
+    }
+    items.Append(menu);
+}
+
+// The diagnostics discovery already identifies this exact native command bar.
+// Add one AppBarButton to its PrimaryCommands (native overflow handles narrow
+// windows). Do not modify the command bar template or any native command.
+void RemoveCommandBarButton(HeaderRecord& record) noexcept {
+    try {
+        auto bar=record.commandBar.get();auto button=record.commandButton.get();
+        if(button&&record.commandOpeningRegistered) {
+            try {
+                auto menu=button.Flyout().try_as<c::MenuFlyout>();
+                if(menu){menu.Opening(record.commandOpening);menu.Hide();menu.Items().Clear();}
+            }catch(...){}
+        }
+        if(bar&&button) {
+            auto commands=bar.PrimaryCommands();uint32_t index=0;
+            if(commands.IndexOf(button.as<c::ICommandBarElement>(),index))commands.RemoveAt(index);
+        }
+    }catch(...){}
+    record.commandOpeningRegistered=false;record.commandButton={};record.commandBar={};
+    try{if(auto fallback=record.button.get())fallback.Visibility(x::Visibility::Visible);}catch(...){}
+}
+
+void RefreshCommandBar(std::shared_ptr<HeaderRecord> const& record) noexcept {
+    try {
+        if(!GroupsActive()||!record->queue.HasThreadAccess())return;
+        auto tab=record->tab.get();auto fallback=record->button.get();
+        if(!tab||!fallback||!tab.XamlRoot())return;
+        std::vector<c::CommandBar> bars;
+        {
+            std::lock_guard<std::mutex> lock(g_commandBarLock);
+            for(auto it=g_commandBars.begin();it!=g_commandBars.end();) {
+                if(it->thread!=GetCurrentThreadId()){++it;continue;}
+                auto bar=it->bar.get();
+                if(!bar){it=g_commandBars.erase(it);continue;}
+                if(bar.XamlRoot()&&bar.Name()==L"FileExplorerCommandBar"&&
+                    bar.Visibility()==x::Visibility::Visible&&bar.ActualWidth()>0&&
+                    std::find(bars.begin(),bars.end(),bar)==bars.end())bars.push_back(bar);
+                ++it;
+            }
+        }
+        c::CommandBar target{nullptr};size_t rootMatches=0;
+        auto root=tab.XamlRoot();
+        for(auto const& bar:bars)if(bar.XamlRoot()==root){target=bar;++rootMatches;}
+        // Explorer builds may use distinct title-bar/command-bar islands.
+        // Permit only a single live TabView + named command bar on the same
+        // dispatcher thread; multiple candidates are never guessed.
+        if(rootMatches==0&&bars.size()==1) {
+            size_t liveTabs=0;
+            std::vector<std::shared_ptr<HeaderRecord>> records;
+            {std::lock_guard<std::mutex> lock(g_headersLock);records=g_headers;}
+            for(auto const& other:records)if(other->uiThread==record->uiThread) {
+                auto t=other->tab.get();auto h=other->header.get();
+                if(t&&h&&t.XamlRoot()&&t.TabStripHeader()==h.as<Inspectable>())++liveTabs;
+            }
+            if(liveTabs==1)target=bars.front();
+        } else if(rootMatches!=1)target=nullptr;
+        // Never attach a second owned command to a bar already associated
+        // with another live header, even during transient tree replacement.
+        if(target) {
+            std::vector<std::shared_ptr<HeaderRecord>> records;
+            {std::lock_guard<std::mutex> lock(g_headersLock);records=g_headers;}
+            for(auto const& other:records)if(other!=record&&other->uiThread==record->uiThread&&
+                other->commandBar.get()==target&&other->commandButton.get()){target=nullptr;break;}
+        }
+        auto current=record->commandBar.get();auto button=record->commandButton.get();
+        if(target&&current==target&&button) {
+            uint32_t index=0;
+            if(target.PrimaryCommands().IndexOf(button.as<c::ICommandBarElement>(),index)) {
+                fallback.Visibility(x::Visibility::Collapsed);return;
+            }
+        }
+        if(current||button||record->commandOpeningRegistered)RemoveCommandBarButton(*record);
+        if(!target) {
+            if(fallback.Visibility()!=x::Visibility::Visible){fallback.Visibility(x::Visibility::Visible);ScheduleVisualRefresh(record);}
+            return; // preserve the confirmed top-bar fallback
+        }
+        c::AppBarButton command;
+        command.Label(L"Groups");
+        c::SymbolIcon icon;icon.Symbol(c::Symbol::Folder);command.Icon(icon);
+        x::Automation::AutomationProperties::SetName(command,L"Groups");
+        c::ToolTipService::SetToolTip(command,winrt::box_value(winrt::hstring(L"Tab groups")));
+        c::MenuFlyout menu;
+        std::weak_ptr<HeaderRecord> weak=record;
+        record->commandOpening=menu.Opening([weak](Inspectable const& sender,Inspectable const&) {
+            if(!GroupsActive())return;
+            try{if(auto state=weak.lock())BuildGroupsMenu(state,sender.as<c::MenuFlyout>());}
+            catch(...){ETG_LOG(L"ETG commandbar: menu failed 0x%08X",unsigned(winrt::to_hresult()));}
+        });
+        record->commandOpeningRegistered=true;
+        command.Flyout(menu);
+        record->commandBar=winrt::make_weak(target);record->commandButton=winrt::make_weak(command);
+        target.PrimaryCommands().Append(command.as<c::ICommandBarElement>());
+        uint32_t index=0;
+        if(!target.PrimaryCommands().IndexOf(command.as<c::ICommandBarElement>(),index)){
+            RemoveCommandBarButton(*record);return;
+        }
+        fallback.Visibility(x::Visibility::Collapsed);
+        ETG_LOG(L"ETG commandbar: Groups installed name=%ls same-root=%d thread=%lu",
+            target.Name().c_str(),int(target.XamlRoot()==root),GetCurrentThreadId());
+        ScheduleVisualRefresh(record);
+    }catch(...) {
+        RemoveCommandBarButton(*record);
+        ETG_LOG(L"ETG commandbar: placement failed; tab-strip fallback retained 0x%08X",unsigned(winrt::to_hresult()));
+    }
+}
+
+void ObserveCommandBar(c::CommandBar const& bar) {
+    if(!bar||bar.Name()!=L"FileExplorerCommandBar"||!bar.DispatcherQueue().HasThreadAccess())return;
+    DWORD thread=GetCurrentThreadId();
+    {
+        std::lock_guard<std::mutex> lock(g_commandBarLock);
+        for(auto const& seen:g_commandBars)if(seen.thread==thread&&seen.bar.get()==bar)return;
+        g_commandBars.push_back({thread,winrt::make_weak(bar)});
+    }
+    // Diagnostics callbacks only observe. Placement runs later on the
+    // owning dispatcher, after Explorer has installed its native commands.
+    std::vector<std::shared_ptr<HeaderRecord>> records;
+    {std::lock_guard<std::mutex> lock(g_headersLock);records=g_headers;}
+    for(auto const& record:records)if(record->uiThread==thread) {
+        std::weak_ptr<HeaderRecord> weak=record;
+        record->queue.TryEnqueue([weak](){if(auto state=weak.lock())RefreshCommandBar(state);});
+    }
 }
 
 void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
@@ -4103,6 +4421,7 @@ void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     auto tab = record->tab.get();
     auto header = record->header.get();
     if (!tab || !header || tab.TabStripHeader() != header.as<Inspectable>()) return;
+    RefreshCommandBar(record);
     PruneGroups(*record, tab);
     auto visuals = SnapshotTabs(*record, tab);
     try {
@@ -4184,8 +4503,12 @@ void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     RefreshChips(record);
     RefreshInlinePlacement(record,tab,visuals);
     QueuePostMoveLayout(record);
-    if(record->persistDirty||record->persistExplicitRemove)
+    if(record->persistDirty||!record->releaseSavedIds.empty()) {
+        if(!record->manualId.empty()){
+            FinishManualRestore(record,false,true);record->persistStatus=L"Restore stopped: groups changed";record->restoreNotice=true;
+        }
         SaveLiveGroups(record,tab,SnapshotTabs(*record,tab));
+    }
 }
 
 void ScheduleVisualRefresh(std::shared_ptr<HeaderRecord> const& record) {
@@ -4421,7 +4744,7 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
     }
     auto record = std::make_shared<HeaderRecord>();
     record->tab = winrt::make_weak(tab);
-    record->queue = queue;
+    record->queue = queue;record->uiThread=GetCurrentThreadId();
     {
         std::lock_guard<std::mutex> lock(g_headersLock);
         if (g_stopping.load() || g_detached.load()) return;
@@ -4630,6 +4953,7 @@ void RemoveHeaders() noexcept {
                         try { tab.TabDragCompleted(record->nativeDragComplete); } catch (...) {}
                     if (tab && record->nativeDragOutsideRegistered)
                         try { tab.TabDroppedOutside(record->nativeDragOutside); } catch (...) {}
+                    RemoveCommandBarButton(*record);
                     ResetGroupDrag(*record);
                     RemoveInlineHost(*record);
                     record->chipVisuals.clear();
@@ -4694,7 +5018,7 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
                     static_cast<unsigned long long>(relation.Parent),
                     GetCurrentThreadId());
         }
-        // Read-only discovery for the optional future command-bar placement.
+        // Observe the verified native command bar; actual insertion is deferred.
         if (mutation == Add && (std::wcscmp(type, L"Microsoft.UI.Xaml.Controls.CommandBar") == 0 ||
             (std::wcsstr(type, L"FileExplorerExtensions.") && std::wcsstr(type, L"CommandBar")))) {
             Inspectable command{nullptr};
@@ -4704,6 +5028,7 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
                 if (framework)
                     ETG_LOG(L"ETG commandbar: type=%ls name=%ls thread=%lu", type,
                         framework.Name().c_str(), GetCurrentThreadId());
+                if(auto bar=command.try_as<c::CommandBar>())ObserveCommandBar(bar);
             }
         }
         if (explorerTabView) ScheduleHeader(diagnostics.get(), element.Handle);
@@ -4899,7 +5224,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 6 v0.7.1: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 6 v0.7.2: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -4958,6 +5283,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 6 v0.7.1: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 6 v0.7.2: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
