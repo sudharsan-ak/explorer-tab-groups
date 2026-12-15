@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 6: persistent native Explorer tab groups
-// @version         0.7.2
+// @version         0.7.3
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -45,6 +45,11 @@ opened on startup. Use Groups > Saved groups to restore one group or all
 inactive saved groups, including into a window that already has groups.
 Only ungrouped matching tabs are reused; existing groups and unrelated tabs
 are left intact. Ungroup keeps tabs open and the saved group available;
+Close group saves the complete group before closing its native member tabs;
+the saved group can be restored from the command bar at any time.
+Closing the last group creates a new ungrouped tab to keep Explorer open.
+If location verification, saving, or a native close fails, remaining tabs
+stay open and the saved group is retained.
 Delete saved group permanently removes an inactive saved group.
 Ambiguous duplicate/window matches are deferred.
 The selected item stays visible, even when its saved group was collapsed.
@@ -88,6 +93,8 @@ After disabling this test build, restart Explorer before retesting/upgrading.
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.h>
 #include <algorithm>
@@ -469,6 +476,18 @@ RestorePlan PlanIndependentRestore(SavedLayout const& saved,
 }
 
 struct RestoreJob;
+struct GroupCloseJob {
+    struct Member {winrt::weak_ref<Inspectable> item;std::wstring path;};
+    enum class Phase {Prepare,WaitSave,WaitAdd,CloseNext,WaitRemove};
+    Phase phase=Phase::Prepare;
+    uint64_t group=0;HWND root=nullptr;
+    ULONGLONG notBefore=0,deadline=0;
+    bool originalCollapsed=false,expanded=false,issuedClose=false;
+    size_t next=0,pendingIndex=kNoSlot;
+    std::vector<Member> targets;
+    std::vector<winrt::weak_ref<Inspectable>> expected;
+    SavedLayout saved;
+};
 struct PersistBinding {winrt::weak_ref<Inspectable> item; HWND hwnd=nullptr;};
 struct PersistLocation {winrt::weak_ref<Inspectable> item; std::wstring title,path;};
 
@@ -576,6 +595,7 @@ struct HeaderRecord {
     std::vector<std::wstring> releaseSavedIds;
     bool restoreNotice=false;
     std::shared_ptr<RestoreJob> restoreJob;
+    std::shared_ptr<GroupCloseJob> closeJob;
 };
 
 std::mutex g_headersLock;
@@ -1358,6 +1378,7 @@ void ScheduleVisualRefresh(std::shared_ptr<HeaderRecord> const& record);
 void AppendPersistenceMenu(std::shared_ptr<HeaderRecord> const& record,
     winrt::Windows::Foundation::Collections::IVector<c::MenuFlyoutItemBase> const& items);
 void ToggleGroup(std::shared_ptr<HeaderRecord> const& record, uint64_t id);
+void StartCloseGroup(std::shared_ptr<HeaderRecord> const& record,uint64_t id);
 void QueueSelectMember(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
                        winrt::weak_ref<Inspectable> target);
 
@@ -1438,12 +1459,13 @@ c::MenuFlyoutItem ActionItem(std::wstring const& text,
     std::shared_ptr<HeaderRecord> const& record, Action action, bool enabled = true) {
     c::MenuFlyoutItem item;
     item.Text(winrt::hstring(text));
-    item.IsEnabled(enabled);
+    item.IsEnabled(enabled&&!record->closeJob);
     std::weak_ptr<HeaderRecord> weak = record;
     item.Click([weak, action](auto const&, auto const&) {
         if (!GroupsActive()) return;
         try {
             if (auto state = weak.lock()) {
+                if(state->closeJob)return;
                 if(!state->persistRoot)state->persistInteractionRoot=ExplorerOwner(GetForegroundWindow());
                 action(state); ScheduleVisualRefresh(state);
             }
@@ -1488,6 +1510,9 @@ void BuildGroupActions(std::shared_ptr<HeaderRecord> const& record, uint64_t id,
         }, bool(selected)));
     appendAction(c::Symbol::Edit, ActionItem(L"Rename / change color", record,
         [id](auto const& state) { QueueEdit(state, id); }));
+    appendAction(c::Symbol::Cancel, ActionItem(L"Close group", record,
+        [id](auto const& state) {StartCloseGroup(state,id);},
+        !group->members.empty()&&record->manualId.empty()));
     appendAction(c::Symbol::ClearSelection, ActionItem(L"Ungroup (keep tabs open)", record,
         [id](auto const& state) {
             auto& groups = state->groups;
@@ -1971,7 +1996,7 @@ bool GroupHidden(HeaderRecord& record, uint64_t id) {
 
 // Keep the native selected tab visible; never create/close a tab to collapse.
 void ToggleGroup(std::shared_ptr<HeaderRecord> const& record, uint64_t id) {
-    if (!GroupsActive()) return;
+    if (!GroupsActive()||record->closeJob) return;
     auto tab = record->tab.get();
     if (!tab) return;
     PruneGroups(*record, tab);
@@ -3923,7 +3948,7 @@ bool SameMembershipShape(SavedLayout const& a,SavedLayout const& b) {
 void SaveLiveGroups(std::shared_ptr<HeaderRecord> const& record,c::TabView const& tab,
                     std::vector<NativeVisual> const& visuals) noexcept {
     try {
-        if(!GroupsActive()||!tab.XamlRoot()||record->nativeAutoBusy||
+        if(!GroupsActive()||!tab.XamlRoot()||record->closeJob||record->nativeAutoBusy||
            record->groupBatchBusy||record->nativeOrderProbe||record->dragGroup)return;
         // Ungroup releases ownership but retains the independent saved record.
         for(auto const& id:record->releaseSavedIds){ReleaseClaim(record,id);record->persistLast.erase(id);}
@@ -4000,7 +4025,7 @@ void SaveLiveGroups(std::shared_ptr<HeaderRecord> const& record,c::TabView const
                 resolved,members,unsigned(visuals.size()),int(complete));
         }
         record->persistDirty=std::any_of(record->groups.begin(),record->groups.end(),[](auto const& g){return g.saveDirty;});
-        if(queued)record->persistStatus=ready?L"Saving groups...":L"Groups queued; checking local storage";
+        if(queued&&!record->restoreNotice)record->persistStatus=ready?L"Saving groups...":L"Groups queued; checking local storage";
     }catch(...){ETG_LOG(L"ETG persist: saving groups failed 0x%08X",unsigned(winrt::to_hresult()));}
 }
 
@@ -4016,7 +4041,7 @@ void FinishManualRestore(std::shared_ptr<HeaderRecord> const& record,bool applie
 }
 
 void StartGroupRestore(std::shared_ptr<HeaderRecord> const& record,std::vector<std::wstring> ids) {
-    if(!record->manualId.empty()||ids.empty())return;
+    if(record->closeJob||!record->manualId.empty()||ids.empty())return;
     auto root=ExplorerOwner(GetForegroundWindow());
     if(!root)return;
     ids.erase(std::remove_if(ids.begin(),ids.end(),[&](auto const& id){
@@ -4032,14 +4057,290 @@ void StartGroupRestore(std::shared_ptr<HeaderRecord> const& record,std::vector<s
     record->persistPathStable=0;record->persistPathTick=0;
 }
 
+// Match actual item identities, never tab titles or positions alone. Native
+// close/add transitions may only remove/insert the single requested item.
+template<class T>
+bool ExactRemoval(std::vector<T> const& before,std::vector<T> const& after,size_t removed) {
+    if(removed>=before.size()||after.empty()||after.size()+1!=before.size())return false;
+    for(size_t i=0,j=0;i<before.size();++i)if(i!=removed&&before[i]!=after[j++])return false;
+    return true;
+}
+template<class T>
+size_t ExactInsertion(std::vector<T> const& before,std::vector<T> const& after) {
+    if(after.size()!=before.size()+1)return kNoSlot;
+    size_t found=kNoSlot;
+    for(size_t i=0;i<after.size();++i) {
+        if(std::find(before.begin(),before.end(),after[i])!=before.end())continue;
+        if(found!=kNoSlot)return kNoSlot;
+        found=i;
+    }
+    if(found==kNoSlot)return kNoSlot;
+    for(size_t i=0,j=0;i<after.size();++i)if(i!=found&&after[i]!=before[j++])return kNoSlot;
+    return found;
+}
+bool CoversGroupPaths(SavedLayout const& saved,std::vector<std::wstring> const& current) {
+    std::vector<bool> used(saved.tabs.size(),false);
+    for(auto const& path:current) {
+        size_t i=0;
+        for(;i<saved.tabs.size();++i)if(!used[i]&&saved.tabs[i].group&&SameLocation(saved.tabs[i].location,path))break;
+        if(i==saved.tabs.size())return false;
+        used[i]=true;
+    }
+    return !current.empty();
+}
+
+std::vector<Inspectable> CloseItems(std::vector<NativeVisual> const& visuals) {
+    std::vector<Inspectable> items;
+    for(auto const& v:visuals)items.push_back(v.item);
+    return items;
+}
+std::vector<Inspectable> ExpectedCloseItems(GroupCloseJob const& job) {
+    std::vector<Inspectable> items;
+    for(auto const& w:job.expected)items.push_back(w.get());
+    return items;
+}
+void CaptureCloseItems(GroupCloseJob& job,std::vector<NativeVisual> const& visuals) {
+    job.expected.clear();
+    for(auto const& v:visuals)job.expected.push_back(winrt::make_weak(v.item));
+}
+
+// Invoke the actual native button associated with the verified data item.
+// No synthetic keystrokes, guessed WM_COMMAND close IDs, or item-vector deletes.
+bool InvokeNativeTabButton(c::Button const& button) {
+    if(!button||!button.IsEnabled()||!button.XamlRoot())return false;
+    auto peer=x::Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(button);
+    if(!peer)return false;
+    auto invoke=peer.GetPattern(x::Automation::Peers::PatternInterface::Invoke)
+        .try_as<x::Automation::Provider::IInvokeProvider>();
+    if(!invoke)return false;
+    invoke.Invoke();return true;
+}
+
+void FinishCloseGroup(std::shared_ptr<HeaderRecord> const& record,bool success,std::wstring const& reason) {
+    auto job=std::move(record->closeJob);
+    if(!job)return;
+    auto group=FindGroup(*record,job->group);
+    std::wstring name=group?group->name:L"Group";
+    if(success) {
+        if(group) {
+            auto id=group->savedId;
+            auto& groups=record->groups;
+            groups.erase(std::remove_if(groups.begin(),groups.end(),[&](auto const& g){return g.id==job->group;}),groups.end());
+            ReleaseClaim(record,id);record->persistLast.erase(id);
+        }
+        record->autoRestoreSuppressed=true;
+        record->persistStatus=L"Group closed; saved group available";
+        ETG_LOG(L"ETG close: saved group closed members=%u",unsigned(job->targets.size()));
+    } else {
+        if(group) {
+            if(job->expanded)group->collapsed=job->originalCollapsed;
+            // A native request may complete late. Protect the full committed
+            // record even after a failed/partial close, never save the subset.
+            if(job->issuedClose){group->savePartial=true;group->saveDirty=false;}
+        }
+        record->persistStatus=L"Close group stopped: "+reason;
+        ETG_LOG(L"ETG close: stopped closed=%u reason=%ls",unsigned(job->next),reason.c_str());
+        if(GroupsActive()&&ExplorerOwner(GetForegroundWindow())==job->root) {
+            auto message=L"Could not finish closing \""+name+L"\". "+reason+L".";
+            if(job->issuedClose)message+=L" The full saved group is retained.";
+            MessageBoxW(job->root,message.c_str(),L"Close group",MB_OK|MB_ICONINFORMATION);
+        }
+    }
+    record->restoreNotice=!success;record->chipSignature.clear();
+    record->persistDirty=std::any_of(record->groups.begin(),record->groups.end(),[](auto const& g){return g.saveDirty;});
+    record->persistPathStable=0;record->persistPathTick=0;
+    ScheduleVisualRefresh(record);
+}
+
+void StartCloseGroup(std::shared_ptr<HeaderRecord> const& record,uint64_t id) {
+    if(!GroupsActive()||record->closeJob||!record->manualId.empty()||record->nativeAutoBusy||
+       record->groupBatchBusy||record->nativeOrderProbe||record->nativeOrderProbeReady||record->dragGroup||
+       record->pendingOrderGroup||record->pendingBlockGroup||!record->nativeAutoExpected.empty())return;
+    auto group=FindGroup(*record,id);auto tab=record->tab.get();
+    auto root=ExplorerOwner(GetForegroundWindow());
+    if(!group||!tab||!root||group->members.empty()||(record->persistRoot&&record->persistRoot!=root))return;
+    PruneGroups(*record,tab);
+    auto visuals=SnapshotTabs(*record,tab);
+    if(visuals.empty()||visuals.size()>kMaxSavedTabs)return;
+    auto job=std::make_shared<GroupCloseJob>();
+    job->group=id;job->root=root;job->originalCollapsed=group->collapsed;
+    job->notBefore=GetTickCount64();job->deadline=job->notBefore+12000;
+    CaptureCloseItems(*job,visuals);
+    for(auto it=visuals.rbegin();it!=visuals.rend();++it)if(it->groupId==id)
+        job->targets.push_back({winrt::make_weak(it->item),{}});
+    if(job->targets.empty()||job->targets.size()!=group->members.size())return;
+    record->persistInteractionRoot=root;record->autoRestoreSuppressed=true;
+    record->persistStatus=L"Saving group before closing...";record->restoreNotice=true;
+    record->closeJob=std::move(job);
+    ETG_LOG(L"ETG close: requested group=%llu tabs=%u",static_cast<unsigned long long>(id),unsigned(record->closeJob->targets.size()));
+}
+
+void CloseGroupTick(std::shared_ptr<HeaderRecord> const& record,c::TabView const& tab) noexcept {
+    auto job=record->closeJob;
+    if(!job)return;
+    try {
+        auto fail=[&](std::wstring const& why){FinishCloseGroup(record,false,why);};
+        auto now=GetTickCount64();
+        auto resetDeadline=[&](){job->deadline=GetTickCount64()+12000;job->notBefore=GetTickCount64();};
+        auto group=FindGroup(*record,job->group);
+        if(!group||!tab.XamlRoot()||ExplorerOwner(GetForegroundWindow())!=job->root||
+           record->nativeAutoBusy||record->groupBatchBusy||record->nativeOrderProbe||record->nativeOrderProbeReady||
+           record->dragGroup||record->pendingOrderGroup||record->pendingBlockGroup) {
+            fail(L"Explorer window or group changed");return;
+        }
+        if(now>job->deadline){fail(L"Native tab operation or saved locations could not be verified");return;}
+        auto visuals=SnapshotTabs(*record,tab);
+        auto actual=CloseItems(visuals);auto expected=ExpectedCloseItems(*job);
+        using Phase=GroupCloseJob::Phase;
+        if(job->phase==Phase::WaitAdd) {
+            if(actual==expected)return;
+            auto inserted=ExactInsertion(expected,actual);
+            if(inserted==kNoSlot||visuals[inserted].groupId){fail(L"Replacement tab could not be verified");return;}
+            CaptureCloseItems(*job,visuals);
+            job->phase=Phase::CloseNext;resetDeadline();
+            // Explorer selects its new native tab. No group membership is
+            // assigned to that tab, and it is never a close target.
+            return;
+        }
+        if(job->phase==Phase::WaitRemove) {
+            if(actual==expected)return;
+            if(!ExactRemoval(expected,actual,job->pendingIndex)){fail(L"Unexpected native tab change");return;}
+            CaptureCloseItems(*job,visuals);
+            ++job->next;
+            if(job->next==job->targets.size()){FinishCloseGroup(record,true,L"");return;}
+            job->phase=Phase::CloseNext;resetDeadline();
+            // Fresh Shell snapshot after the actual native removal is needed
+            // before the next target can be verified.
+            return;
+        }
+        if(actual!=expected){fail(L"Tabs changed while closing was pending");return;}
+        // Any group changes or target reassignment also invalidate the job.
+        if(size_t(std::count_if(visuals.begin(),visuals.end(),[&](auto const& v){return v.groupId==job->group;}))!=
+           job->targets.size()-job->next) {
+            fail(L"Group membership changed");return;
+        }
+        for(size_t i=job->next;i<job->targets.size();++i) {
+            auto item=job->targets[i].item.get();
+            if(!item||std::none_of(visuals.begin(),visuals.end(),[&](auto const& v){return v.item==item&&v.groupId==job->group;})){
+                fail(L"Group membership changed");return;
+            }
+        }
+        if(job->phase==Phase::WaitSave) {
+            bool committed=false;
+            {
+                std::lock_guard<std::mutex> lock(g_persistLock);
+                committed=g_storeReady&&std::any_of(g_savedLayouts.begin(),g_savedLayouts.end(),
+                    [&](auto const& s){return SameLayout(s,job->saved);});
+            }
+            if(!committed)return;
+            record->persistStatus=L"Closing group...";
+            // Keep the original collapsed flag in the durable record, but
+            // temporarily reveal native controls so the close buttons exist.
+            group->collapsed=false;job->expanded=true;record->chipSignature.clear();
+            ScheduleVisualRefresh(record);
+            if(job->targets.size()==visuals.size()) {
+                auto host=FindNamedVisual(tab,L"TabContainerGrid",7);
+                auto add=FindNamedVisual(host,L"AddButton",8).try_as<c::Button>();
+                if(!add||!InvokeNativeTabButton(add)){fail(L"Could not create a tab to keep Explorer open");return;}
+                job->phase=Phase::WaitAdd;resetDeadline();return;
+            }
+            job->phase=Phase::CloseNext;resetDeadline();return;
+        }
+        std::shared_ptr<const ShellLocationSnapshot> snap;
+        {std::lock_guard<std::mutex> lock(g_persistLock);snap=g_locations;}
+        if(!snap||!snap->tick||snap->tick<job->notBefore||now-snap->tick>3000)return;
+        std::vector<std::wstring> paths;ShellWindowLocations const* window=nullptr;
+        if(!ResolveWindowLocations(*record,tab,visuals,*snap,paths,window)||!window||window->root!=job->root)return;
+        if(job->phase==Phase::Prepare) {
+            std::vector<std::wstring> memberPaths;
+            for(auto& target:job->targets) {
+                auto item=target.item.get();
+                auto where=std::find_if(visuals.begin(),visuals.end(),[&](auto const& v){return v.item==item;});
+                if(where==visuals.end())return;
+                target.path=paths[size_t(where-visuals.begin())];
+                if(!IsAbsoluteLocation(target.path)){fail(L"A group folder is not restorable");return;}
+                memberPaths.push_back(target.path);
+            }
+            if(group->savePartial&&!group->saveDirty) {
+                auto old=record->persistLast.find(group->savedId);
+                if(old==record->persistLast.end()||!CoversGroupPaths(old->second,memberPaths)){
+                    fail(L"Some open folders are not in the saved group");return;
+                }
+                job->saved=old->second;
+            } else {
+                if(group->savePartial) {
+                    auto fresh=NewLayoutId();
+                    if(fresh.empty()||!ClaimLayout(record,fresh,job->root)){fail(L"Could not save the group");return;}
+                    ReleaseClaim(record,group->savedId);record->persistLast.erase(group->savedId);
+                    group->savedId=std::move(fresh);group->savePartial=false;
+                }
+                if(group->savedId.empty())group->savedId=NewLayoutId();
+                if(record->persistWindowId.empty())record->persistWindowId=NewLayoutId();
+                if(group->savedId.empty()||record->persistWindowId.empty()||!ClaimLayout(record,group->savedId,job->root)) {
+                    fail(L"Could not save the group");return;
+                }
+                job->saved=CaptureGroupLayout(*record,tab,*group,visuals,paths);
+                job->saved.groups.front().collapsed=job->originalCollapsed;
+            }
+            if(!ValidLayout(job->saved)||!CoversGroupPaths(job->saved,memberPaths)){
+                fail(L"Group content could not be saved safely");return;
+            }
+            QueueLayoutChange({job->saved,false});record->persistLast[group->savedId]=job->saved;
+            group->saveDirty=false;job->phase=Phase::WaitSave;resetDeadline();return;
+        }
+        // Verify the remaining targets still point to their saved locations,
+        // including after selection changes or an intervening native close.
+        for(size_t i=job->next;i<job->targets.size();++i){
+            auto item=job->targets[i].item.get();
+            auto where=std::find_if(visuals.begin(),visuals.end(),[&](auto const& v){return v.item==item;});
+            if(where==visuals.end()||!SameLocation(paths[size_t(where-visuals.begin())],job->targets[i].path)){
+                fail(L"A group folder changed after saving");return;
+            }
+        }
+        if(visuals.size()<2||std::none_of(visuals.begin(),visuals.end(),[&](auto const& v){return v.groupId!=job->group;})){
+            fail(L"No other tab is available to keep Explorer open");return;
+        }
+        auto target=job->targets[job->next].item.get();
+        auto where=std::find_if(visuals.begin(),visuals.end(),[&](auto const& v){return v.item==target;});
+        if(where==visuals.end()||where->groupId!=job->group)return;
+        auto container=tab.ContainerFromItem(target).try_as<c::TabViewItem>();
+        if(container&&container.IsClosable()) {
+            auto close=FindNamedVisual(container,L"CloseButton",8).try_as<c::Button>();
+            if(!close)close=FindNamedVisual(container,L"PART_CloseButton",8).try_as<c::Button>();
+            if(close&&close.IsEnabled()&&close.XamlRoot()) {
+                job->pendingIndex=size_t(where-visuals.begin());
+                bool previouslyIssued=job->issuedClose;
+                job->issuedClose=true;job->phase=Phase::WaitRemove;resetDeadline();
+                if(InvokeNativeTabButton(close))return;
+                // Returning false means no Invoke request was issued. A
+                // compact background tab may become invokable when selected.
+                job->issuedClose=previouslyIssued;job->phase=Phase::CloseNext;
+            }
+        }
+        // An unrealized/compact native tab may only expose the close button
+        // when selected. Select the verified target, then wait for fresh
+        // native layout and location evidence; never blindly close selection.
+        if(tab.SelectedItem()!=target){tab.SelectedItem(target);resetDeadline();return;}
+        fail(L"Native tab close button could not be found");
+    }catch(...){
+        ETG_LOG(L"ETG close: exception 0x%08X",unsigned(winrt::to_hresult()));
+        try{FinishCloseGroup(record,false,L"Native tab operation failed");}catch(...){}
+    }
+}
+
 void RefreshCommandBar(std::shared_ptr<HeaderRecord> const& record) noexcept;
 
 void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
     try {
-        if(!GroupsActive()||record->nativeAutoBusy||record->groupBatchBusy||record->nativeOrderProbe||
-            record->nativeOrderProbeReady||record->dragGroup||record->visualPending)return;
+        if(!GroupsActive())return;
         auto tab=record->tab.get();auto header=record->header.get();
         if(!tab||!header||!tab.XamlRoot()||tab.TabStripHeader()!=header.as<Inspectable>())return;
+        if(record->closeJob) {
+            if(!record->visualPending||GetTickCount64()>record->closeJob->deadline)CloseGroupTick(record,tab);
+            return;
+        }
+        if(record->nativeAutoBusy||record->groupBatchBusy||record->nativeOrderProbe||
+            record->nativeOrderProbeReady||record->dragGroup||record->visualPending)return;
         RefreshCommandBar(record);
         PruneGroups(*record,tab);
         auto visuals=SnapshotTabs(*record,tab);
@@ -4226,12 +4527,12 @@ void AppendPersistenceMenu(std::shared_ptr<HeaderRecord> const& record,
         allCommitted&=std::any_of(committed.begin(),committed.end(),[&](auto const& l){return SameLayout(l,live);});
         members+=SavedMemberCount(live);resolved+=ResolvedMemberCount(live);
     }
-    if(!record->groups.empty()&&record->manualId.empty()&&!record->restoreNotice) {
+    if(!record->groups.empty()&&record->manualId.empty()&&!record->closeJob&&!record->restoreNotice) {
         if(anyLive&&allCommitted) {
             displayStatus=L"Groups saved";
             if(resolved<members)displayStatus+=L" ("+std::to_wstring(resolved)+L"/"+std::to_wstring(members)+L" folders ready)";
         } else displayStatus=L"Saving groups...";
-    } else if(record->groups.empty()&&record->manualId.empty()&&!record->restoreNotice&&!saved.empty())
+    } else if(record->groups.empty()&&record->manualId.empty()&&!record->closeJob&&!record->restoreNotice&&!saved.empty())
         displayStatus=L"Saved groups available";
     c::MenuFlyoutItem status;status.Text(winrt::hstring(displayStatus));status.IsEnabled(false);items.Append(status);
     if(saved.empty())return;
@@ -4260,7 +4561,7 @@ void AppendPersistenceMenu(std::shared_ptr<HeaderRecord> const& record,
         if(!active&&ready)restoreAll.push_back(layout.id);
         entries.push_back({&layout,active,here,ready});
     }
-    const bool idle=record->manualId.empty();
+    const bool idle=record->manualId.empty()&&!record->closeJob;
     menu.Items().Append(ActionItem(L"Restore all groups",record,[ids=restoreAll](auto const& state){
         StartGroupRestore(state,ids);
     },idle&&!restoreAll.empty()));
@@ -4960,6 +5261,7 @@ void RemoveHeaders() noexcept {
                     ClearChipMenus(*record);
                     ClearVisuals(*record);
                     RemoveContextMenus(*record);
+                    record->closeJob.reset();
                     record->memberTitles.clear();
                     record->groups.clear();
                     auto header = record->header.get();
@@ -5224,7 +5526,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 6 v0.7.2: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 6 v0.7.3: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -5283,6 +5585,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 6 v0.7.2: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 6 v0.7.3: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
