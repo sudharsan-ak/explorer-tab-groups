@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 6: persistent native Explorer tab groups
-// @version         0.7.3
+// @version         0.7.4
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -55,8 +55,9 @@ Ambiguous duplicate/window matches are deferred.
 The selected item stays visible, even when its saved group was collapsed.
 Unresolved or unavailable folders are retained in the original saved layout.
 Equal-width tabs reserve space for the inline group headers where the native
-template allows it. When the native tab strip scrolls, arrow buttons in the
-Groups header allow horizontal navigation; the Groups menu remains available.
+template allows it. Collapsed members do not consume the visible width budget.
+When the native tab strip scrolls, arrow buttons in the Groups header allow
+horizontal navigation; the Groups menu remains available.
 Limit the native tab viewport as well as individual tab widths, reserving the
 native add-tab column and a conservative caption-button gutter. Excess tabs
 scroll instead of pushing the add-tab button into the window controls.
@@ -530,6 +531,7 @@ struct HeaderRecord {
     std::vector<InlineSlot> inlineSlots;
     std::vector<OwnedMargin> inlineMargins;
     std::vector<OwnedTabWidth> inlineWidths;
+    std::vector<OwnedTabWidth> inlineMinimums;
     OwnedColumnLimit columnLimit;
     OwnedListLimit listLimit;
     bool viewportUnavailable = false;
@@ -2303,7 +2305,22 @@ bool OwnsInlineWidth(OwnedTabWidth const& entry, c::TabViewItem const& tab) {
         tab.MaxWidth() == entry.applied;
 }
 
+// MinWidth is a temporary floor for visible tabs when native Equal mode
+// still counts collapsed members. Leave Explorer's Width itself untouched.
+bool OwnsInlineMinimum(OwnedTabWidth const& entry, c::TabViewItem const& tab) {
+    auto property = x::FrameworkElement::MinWidthProperty();
+    return tab && entry.tab.get() == tab && !tab.GetBindingExpression(property) &&
+        winrt::unbox_value_or<double>(tab.ReadLocalValue(property),NAN) == entry.applied &&
+        tab.MinWidth() == entry.applied;
+}
+
 void RestoreInlineWidths(HeaderRecord& record) noexcept {
+    for (auto const& entry : record.inlineMinimums) try {
+        if (auto tab = entry.tab.get())
+            if (OwnsInlineMinimum(entry,tab))
+                tab.ClearValue(x::FrameworkElement::MinWidthProperty());
+    } catch (...) {}
+    record.inlineMinimums.clear();
     for (auto const& entry : record.inlineWidths) try {
         if (auto tab = entry.tab.get())
             if (OwnsInlineWidth(entry,tab))
@@ -2603,6 +2620,20 @@ double PlanInlineWidthCap(double budget, double margins, size_t visibleCount) {
     return (std::max)(96.0,std::floor((budget-margins)/double(visibleCount)));
 }
 
+// Explorer's normal full-width tab on the tested template is 240 DIPs.
+// Only compensate for tabs hidden by our groups; never make tabs wider than
+// their normal preferred width or the already guarded visible-tab budget.
+constexpr double kNormalExplorerTabWidth = 240.0;
+
+double PlanInlineMinimum(double cap, double preferred, double nativeWidth,
+                         double nativeMin, double nativeMax, bool hasHidden) {
+    if (!hasHidden || cap <= 0 || !std::isfinite(cap) ||
+        !std::isfinite(preferred) || !std::isfinite(nativeWidth) ||
+        !std::isfinite(nativeMin) || std::isnan(nativeMax)) return 0;
+    const double target = (std::min)({cap,preferred,nativeMax});
+    return target > nativeWidth+0.5 && target > nativeMin+0.5 ? target : 0;
+}
+
 void RefreshInlineWidths(HeaderRecord& record) noexcept {
     if (record.inlineBusy || record.inlineUnavailable || record.inlineWidthUnavailable ||
         record.nativeAutoBusy || record.groupBatchBusy || record.nativeOrderProbe || record.dragGroup) return;
@@ -2638,29 +2669,59 @@ void RefreshInlineWidths(HeaderRecord& record) noexcept {
         auto visuals = SnapshotTabs(record,tab);
         std::vector<c::TabViewItem> visible;
         size_t visibleCount = 0;
+        bool hasHidden = false;
         double margins = 0;
         for (auto const& v : visuals) {
             if (!v.container) {
                 // Count potentially visible, unrealized items as well.
                 if (!GroupHidden(record,v.groupId)) ++visibleCount;
+                else hasHidden = true;
                 continue;
             }
-            if (v.container.Visibility() != x::Visibility::Visible) continue;
+            if (v.container.Visibility() != x::Visibility::Visible) {
+                if (GroupHidden(record,v.groupId) && OwnsHidden(record,v)) hasHidden = true;
+                continue;
+            }
             ++visibleCount;
             visible.push_back(v.container);
             auto margin = v.container.Margin();
             margins += margin.Left+margin.Right;
         }
         auto cap = PlanInlineWidthCap(budget,margins,visibleCount);
-        // Reconcile existing ownership. No native Width, MinWidth, binding,
-        // item model, or scroll setting is changed by this layout pass.
+        // Prefer the template's resource when exposed; otherwise retain the
+        // full tab width observed on Explorer. No native Width or binding is
+        // replaced, and all floors are cleared on expansion or teardown.
+        double preferred = kNormalExplorerTabWidth;
+        if (hasHidden) try {
+            auto key = winrt::box_value(winrt::hstring(L"TabViewItemMaxWidth"));
+            auto resources = tab.Resources();
+            if (resources && resources.HasKey(key)) {
+                auto value = winrt::unbox_value_or<double>(resources.Lookup(key),NAN);
+                if (std::isfinite(value) && value >= 96) preferred = value;
+            }
+        } catch (...) {} // Resource may be private to the native template.
+        auto minimumProperty = x::FrameworkElement::MinWidthProperty();
+        auto& minimums = record.inlineMinimums;
+        bool changed = false;
+        // Release obsolete floors before changing maximums. A smaller
+        // viewport must never retain the previously applied larger floor.
+        for (auto it = minimums.begin(); it != minimums.end();) {
+            auto item = it->tab.get();
+            const bool owned = OwnsInlineMinimum(*it,item);
+            if (!owned || std::find(visible.begin(),visible.end(),item) == visible.end() ||
+                PlanInlineMinimum(cap,preferred,item.Width(),it->original,item.MaxWidth(),hasHidden) != it->applied) {
+                if (owned) item.ClearValue(minimumProperty);
+                it = minimums.erase(it);
+                changed = true;
+            } else ++it;
+        }
+        // Keep the existing maximum-width/overflow behavior.
         auto property = x::FrameworkElement::MaxWidthProperty();
         auto needed = [&](c::TabViewItem const& item, double original) {
             return cap > 0 && std::isfinite(item.Width()) &&
                 item.Width() > cap+0.5 && original > cap+0.5 &&
                 item.MinWidth() <= cap;
         };
-        bool changed = false;
         auto& widths = record.inlineWidths;
         for (auto it = widths.begin(); it != widths.end();) {
             auto item = it->tab.get();
@@ -2689,9 +2750,22 @@ void RefreshInlineWidths(HeaderRecord& record) noexcept {
             item.MaxWidth(cap);
             changed = true;
         }
+        // Native Equal mode can leave Width small even though most native
+        // items have been collapsed. Raise only the visible containers to
+        // the available normal width, without changing the native Width.
+        if (hasHidden) for (auto const& item : visible) {
+            if (item.ReadLocalValue(minimumProperty) != x::DependencyProperty::UnsetValue() ||
+                item.GetBindingExpression(minimumProperty)) continue;
+            auto original = item.MinWidth();
+            auto target = PlanInlineMinimum(cap,preferred,item.Width(),original,item.MaxWidth(),true);
+            if (target <= 0) continue;
+            minimums.push_back({winrt::make_weak(item),original,target});
+            item.MinWidth(target);
+            changed = true;
+        }
         if (changed)
-            ETG_LOG(L"ETG overflow: tab-budget=%.1f margins=%.1f visible=%u cap=%.1f capped=%u",
-                budget,margins,unsigned(visibleCount),cap,unsigned(widths.size()));
+            ETG_LOG(L"ETG overflow: tab-budget=%.1f margins=%.1f visible=%u cap=%.1f capped=%u widened=%u",
+                budget,margins,unsigned(visibleCount),cap,unsigned(widths.size()),unsigned(minimums.size()));
     } catch (...) {
         RestoreInlineWidths(record);
         record.inlineWidthUnavailable = true;
@@ -3472,7 +3546,7 @@ void QueuePostMoveLayout(std::shared_ptr<HeaderRecord> const& record) {
             reflow();
             auto settled = MeasureNativeLayout(tab,SnapshotTabs(*state,tab));
             bool refreshed = false;
-            if (state->inlineWidths.empty() && NeedsNativeWidthRefresh(before,settled)) {
+            if (state->inlineWidths.empty() && state->inlineMinimums.empty() && NeedsNativeWidthRefresh(before,settled)) {
                 refreshed = RefreshNativeEqualWidths(tab);
                 if (refreshed) reflow();
             }
@@ -5526,7 +5600,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 6 v0.7.3: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 6 v0.7.4: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -5585,6 +5659,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 6 v0.7.3: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 6 v0.7.4: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
