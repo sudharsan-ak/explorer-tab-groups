@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 6: persistent native Explorer tab groups
-// @version         0.7.4
+// @version         0.7.5
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -518,6 +518,11 @@ struct HeaderRecord {
     winrt::event_token selectionToken{}, itemsToken{};
     bool selectionRegistered = false, itemsRegistered = false;
     bool visualPending = false;
+    // Remember the native selection across a close, not the last group
+    // selected. Weak identities never keep a closed native item alive.
+    winrt::weak_ref<Inspectable> observedSelection, selectionBeforeChange;
+    bool observedSelectionKnown = false, selectionBeforeChangeKnown = false;
+    bool nativeRemovalObserved = false;
     std::vector<ChipVisual> chipVisuals;
     uint64_t dragGroup = 0;
     uint32_t dragPointer = 0;
@@ -1994,6 +1999,48 @@ void ClearVisuals(HeaderRecord& record) noexcept {
 bool GroupHidden(HeaderRecord& record, uint64_t id) {
     auto group = FindGroup(record, id);
     return group && group->collapsed;
+}
+
+// A native close can select the adjacent data item even when its visual is
+// collapsed. Only redirect that selection if the previous selected native
+// item really disappeared. Intentional selection/keyboard navigation stays
+// native, and our own move/restore/close jobs are left alone.
+bool ObserveNativeClose(HeaderRecord const& record) {
+    return !record.nativeAutoBusy && !record.groupBatchBusy && !record.nativeOrderProbe &&
+        !record.nativeOrderProbeReady && !record.dragGroup && !record.closeJob &&
+        record.manualId.empty();
+}
+
+void ClearNativeCloseEvidence(HeaderRecord& record) {
+    record.selectionBeforeChange = winrt::weak_ref<Inspectable>{};
+    record.selectionBeforeChangeKnown = false;
+    record.nativeRemovalObserved = false;
+}
+
+void ObserveNativeSelection(HeaderRecord& record, c::TabView const& tab) {
+    auto selected = tab.SelectedItem();
+    auto previous = record.observedSelection.get();
+    if (!ObserveNativeClose(record)) ClearNativeCloseEvidence(record);
+    else if (record.observedSelectionKnown && (!selected || selected != previous)) {
+        record.selectionBeforeChange = record.observedSelection;
+        record.selectionBeforeChangeKnown = true;
+    }
+    // A null selection may occur between the close and its replacement.
+    // Preserve the previous non-null identity in selectionBeforeChange.
+    record.observedSelectionKnown = bool(selected);
+    record.observedSelection = selected ? winrt::make_weak(selected) : winrt::weak_ref<Inspectable>{};
+}
+
+enum class CloseFallbackKind { Unavailable, Ungrouped, Expanded };
+
+size_t PlanCloseFallback(bool confirmedClose, bool selectedHiddenOrMissing,
+                         std::vector<CloseFallbackKind> const& candidates) {
+    if (confirmedClose && selectedHiddenOrMissing) {
+        for (auto kind : {CloseFallbackKind::Ungrouped, CloseFallbackKind::Expanded})
+            for (size_t i=0;i<candidates.size();++i)
+                if (candidates[i]==kind) return i;
+    }
+    return candidates.size();
 }
 
 // Keep the native selected tab visible; never create/close a tab to collapse.
@@ -4797,6 +4844,14 @@ void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     auto header = record->header.get();
     if (!tab || !header || tab.TabStripHeader() != header.as<Inspectable>()) return;
     RefreshCommandBar(record);
+    // SelectionChanged and TabItemsChanged can arrive in either order.
+    // Inspect both on the queued visual pass, after native removal settles.
+    try { ObserveNativeSelection(*record,tab); }
+    catch (...) { ClearNativeCloseEvidence(*record); }
+    auto previous = record->selectionBeforeChange.get();
+    const bool removal = ObserveNativeClose(*record) && record->selectionBeforeChangeKnown &&
+        record->nativeRemovalObserved;
+    ClearNativeCloseEvidence(*record);
     PruneGroups(*record, tab);
     auto visuals = SnapshotTabs(*record, tab);
     try {
@@ -4831,8 +4886,38 @@ void ApplyGroupVisuals(std::shared_ptr<HeaderRecord> const& record) {
     }), titles.end());
     for (auto const& v : visuals) if (v.groupId) MemberName(*record, tab, v.item);
     auto selected = tab.SelectedItem();
-    // Keyboard shortcuts or native selection can activate a hidden item.
-    // Auto-expand that group rather than leave the active tab invisible.
+    // A closed selected tab must be absent by native identity. A removal
+    // of a background tab or a selection change alone cannot trigger this.
+    if (removal && (!previous || !ItemPresent(tab,previous)) &&
+        std::any_of(record->groups.begin(),record->groups.end(),
+            [](auto const& group){return group.collapsed && !group.members.empty();})) {
+        auto selectedVisual = std::find_if(visuals.begin(),visuals.end(),[&](auto const& v) {
+            return v.item==selected;
+        });
+        const bool hiddenOrMissing = selectedVisual==visuals.end() ||
+            GroupHidden(*record,selectedVisual->groupId);
+        if (hiddenOrMissing) {
+            std::vector<CloseFallbackKind> candidates;
+            for (auto const& v : visuals) {
+                const bool visible = v.container && v.container.Visibility()==x::Visibility::Visible &&
+                    !GroupHidden(*record,v.groupId);
+                candidates.push_back(!visible ? CloseFallbackKind::Unavailable :
+                    v.groupId ? CloseFallbackKind::Expanded : CloseFallbackKind::Ungrouped);
+            }
+            const auto index = PlanCloseFallback(true,hiddenOrMissing,candidates);
+            if (index < visuals.size()) try {
+                tab.SelectedItem(visuals[index].item);
+                selected = tab.SelectedItem();
+                ETG_LOG(L"ETG close: visible fallback selected=%d ungrouped=%d",
+                    int(selected==visuals[index].item),int(!visuals[index].groupId));
+            } catch (...) {
+                selected = tab.SelectedItem(); // Retain the normal fail-open behavior.
+                ETG_LOG(L"ETG close: visible fallback unavailable 0x%08X",unsigned(winrt::to_hresult()));
+            }
+        }
+    }
+    // Intentional keyboard/native selection, or closing the last visible
+    // tab, can still activate a hidden item. Expand only as needed.
     for (auto& group : record->groups) {
         if (!group.collapsed) continue;
         if (group.members.empty() || HasMember(group, selected) || visuals.empty()) {
@@ -5189,8 +5274,14 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
             ++g_installed;
             std::weak_ptr<HeaderRecord> weak = record;
             try {
+                try { ObserveNativeSelection(*record,target); }
+                catch (...) { ClearNativeCloseEvidence(*record); }
                 record->selectionToken = target.SelectionChanged([weak](auto const&, auto const&) {
-                    try { if (auto state = weak.lock()) ScheduleVisualRefresh(state); } catch (...) {}
+                    try { if (auto state = weak.lock()) {
+                        try { if (auto tab = state->tab.get()) ObserveNativeSelection(*state,tab); }
+                        catch (...) { ClearNativeCloseEvidence(*state); }
+                        ScheduleVisualRefresh(state);
+                    }} catch (...) {}
                 });
                 record->selectionRegistered = true;
                 record->itemsToken = target.TabItemsChanged([weak](auto const&, auto const& args) {
@@ -5208,6 +5299,10 @@ void ScheduleHeader(IXamlDiagnostics* diagnostics, InstanceHandle handle) {
                                 int(change),index);
                         }
                         if (state->nativeOrderProbe) ++state->nativeDragChanges;
+                        if (ObserveNativeClose(*state)) {
+                            using Change = winrt::Windows::Foundation::Collections::CollectionChange;
+                            if (args.CollectionChange()==Change::ItemRemoved) state->nativeRemovalObserved=true;
+                        } else ClearNativeCloseEvidence(*state);
                         ScheduleVisualRefresh(state);
                     }} catch (...) {}
                 });
@@ -5600,7 +5695,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 6 v0.7.4: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 6 v0.7.5: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -5659,6 +5754,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 6 v0.7.4: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 6 v0.7.5: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
