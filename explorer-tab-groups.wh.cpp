@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 6: persistent native Explorer tab groups
-// @version         0.7.5
+// @version         0.7.6
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -41,7 +41,9 @@ tabs explicitly; a title alone is never used to reopen a folder.
 Each saved group has its own durable identity. Existing v0.7.0/0.7.1
 window layouts are split into separate saved groups without discarding folders.
 A uniquely matching native window is restored automatically; no tabs are
-opened on startup. Use Groups > Saved groups to restore one group or all
+opened on startup. If distinct folders share a tab title, automatic restore
+can briefly select ambiguous tabs to verify their actual native folder
+identities, then restore a visible selection before applying saved collapse states. Use Groups > Saved groups to restore one group or all
 inactive saved groups, including into a window that already has groups.
 Only ungrouped matching tabs are reused; existing groups and unrelated tabs
 are left intact. Ungroup keeps tabs open and the saved group available;
@@ -594,6 +596,13 @@ struct HeaderRecord {
     std::vector<PersistLocation> persistLocations;
     bool persistDirty=false;
     bool autoRestoreSuppressed=false;
+    // Bounded UI-thread-only verification for same-title/different-path tabs.
+    bool autoProbeActive=false,autoProbeAttempted=false;
+    HWND autoProbeRoot=nullptr;
+    ULONGLONG autoProbeDeadline=0,autoProbeSelectionTick=0;
+    winrt::weak_ref<Inspectable> autoProbeOriginal,autoProbeExpected;
+    std::vector<winrt::weak_ref<Inspectable>> autoProbeItems,autoProbeVisited;
+    std::vector<std::pair<HWND,std::wstring>> autoProbeShell;
     unsigned persistLastResolved=UINT_MAX;
     std::vector<std::wstring> persistPaths;
     std::wstring persistWindowId,manualId,persistStatus=L"Groups will be saved automatically";
@@ -2008,7 +2017,7 @@ bool GroupHidden(HeaderRecord& record, uint64_t id) {
 bool ObserveNativeClose(HeaderRecord const& record) {
     return !record.nativeAutoBusy && !record.groupBatchBusy && !record.nativeOrderProbe &&
         !record.nativeOrderProbeReady && !record.dragGroup && !record.closeJob &&
-        record.manualId.empty();
+        !record.autoProbeActive && record.manualId.empty();
 }
 
 void ClearNativeCloseEvidence(HeaderRecord& record) {
@@ -3667,7 +3676,9 @@ bool PerfectMatch(CandidateGraph const& edges,std::vector<size_t>& mapping) {
 // Reject any feasible perfect match assigning a DIFFERENT location to
 // a tab. Multiple HWNDs at the same path are equivalent for disk identity.
 bool UnambiguousPaths(CandidateGraph const& edges,ShellWindowLocations const& shell,
-                       std::vector<size_t>& mapping,std::vector<std::wstring>& paths) {
+                        std::vector<size_t>& mapping,std::vector<std::wstring>& paths,
+                        size_t* ambiguousRow=nullptr) {
+    if(ambiguousRow)*ambiguousRow=kNoSlot;
     if(!PerfectMatch(edges,mapping))return false;
     paths.clear();
     for(size_t i=0;i<edges.size();++i) {
@@ -3676,7 +3687,10 @@ bool UnambiguousPaths(CandidateGraph const& edges,ShellWindowLocations const& sh
         for(auto alt:edges[i])if(!SameLocation(path,shell.tabs[alt].path)) {
             auto alternate=edges;alternate[i]={alt};
             std::vector<size_t> ignored;
-            if(PerfectMatch(alternate,ignored))return false;
+            if(PerfectMatch(alternate,ignored)) {
+                if(ambiguousRow)*ambiguousRow=i;
+                return false;
+            }
         }
         paths.push_back(path);
     }
@@ -3711,7 +3725,8 @@ TabLocationEvidence ReadTabEvidence(HeaderRecord& record,c::TabView const& tab,N
 
 bool ResolveWindowLocations(HeaderRecord& record,c::TabView const& tab,
     std::vector<NativeVisual> const& visuals,ShellLocationSnapshot const& snap,
-    std::vector<std::wstring>& paths,ShellWindowLocations const*& window) {
+    std::vector<std::wstring>& paths,ShellWindowLocations const*& window,size_t* ambiguousRow=nullptr) {
+    if(ambiguousRow)*ambiguousRow=kNoSlot;
     if(visuals.empty()||visuals.size()>kMaxSavedTabs)return false;
     size_t selected=kNoSlot;
     std::vector<TabLocationEvidence> evidence;
@@ -3766,7 +3781,7 @@ bool ResolveWindowLocations(HeaderRecord& record,c::TabView const& tab,
     }
     auto graph=BuildGraph(evidence,*window,selected,true);
     std::vector<size_t> mapping;
-    if(!UnambiguousPaths(graph,*window,mapping,paths))return false;
+    if(!UnambiguousPaths(graph,*window,mapping,paths,ambiguousRow))return false;
     // A singleton candidate proves a native HWND mapping; duplicate paths
     // with indistinguishable HWNDs are deliberately NOT cached as HWNDs.
     for(size_t i=0;i<graph.size();++i)if(graph[i].size()==1 && i!=selected) {
@@ -3826,6 +3841,175 @@ void QueueLayoutChange(LayoutChange change) {
 
 struct GroupRestoreEntry {SavedLayout saved; RestorePlan plan; bool partial=false;};
 
+// All comparisons are full locations, not display names. The shell child
+// enumeration order is deliberately NOT treated as the native visual order.
+bool SamePathMultiset(std::vector<std::wstring> const& first,std::vector<std::wstring> const& second) {
+    if(first.empty()||first.size()!=second.size())return false;
+    std::vector<bool> used(second.size(),false);
+    for(auto const& path:first) {
+        size_t j=0;
+        for(;j<second.size();++j)if(!used[j]&&SameLocation(path,second[j]))break;
+        if(j==second.size())return false;
+        used[j]=true;
+    }
+    return true;
+}
+
+// Recover only missing NON-member context from compatible independent
+// records of the same saved window. Never invent a member's location or
+// combine contexts whose saved positions, names or resolved paths conflict.
+// This augments temporary restore copies only; the disk format is unchanged.
+std::vector<SavedLayout> CompleteAutoContexts(std::vector<SavedLayout> const& layouts) {
+    auto result=layouts;
+    for(auto& l:result) {
+        if(l.cohort.empty()||l.groups.size()!=1||!SavedMemberCount(l)||
+            ResolvedMemberCount(l)!=SavedMemberCount(l))continue;
+        if(std::none_of(l.tabs.begin(),l.tabs.end(),[](auto const& t){return t.location.empty();}))continue;
+        auto combined=l;
+        bool conflict=false;
+        for(auto const& peer:layouts) {
+            if(peer.id==l.id||peer.cohort!=l.cohort||peer.tabs.size()!=l.tabs.size()||
+                peer.groups.size()!=1||!SavedMemberCount(peer)||
+                ResolvedMemberCount(peer)!=SavedMemberCount(peer))continue;
+            bool compatible=true;
+            for(size_t i=0;i<l.tabs.size();++i) {
+                auto const& a=l.tabs[i];auto const& b=peer.tabs[i];
+                if((a.group&&b.group)||!SameLocation(a.title,b.title)||
+                    (!a.location.empty()&&!b.location.empty()&&!SameLocation(a.location,b.location))) {
+                    compatible=false;break;
+                }
+            }
+            if(!compatible)continue;
+            for(size_t i=0;i<l.tabs.size();++i) {
+                auto& a=combined.tabs[i];auto const& b=peer.tabs[i];
+                if(b.location.empty())continue;
+                if(a.location.empty()&&!a.group)a.location=b.location;
+                else if(!a.location.empty()&&!SameLocation(a.location,b.location)){conflict=true;break;}
+            }
+            if(conflict)break;
+        }
+        if(!conflict)l=std::move(combined);
+    }
+    return result;
+}
+
+bool HasUniqueAutoProbeContext(std::shared_ptr<HeaderRecord> const& record,
+        ShellLocationSnapshot const& snap,ShellWindowLocations const& window,
+        std::vector<SavedLayout> const& saved) {
+    if(!window.complete)return false;
+    std::vector<std::wstring> live;
+    for(auto const& t:window.tabs)live.push_back(t.path);
+    std::wstring cohort;
+    for(auto const& l:saved) {
+        if(l.groups.size()!=1||!SavedMemberCount(l)||l.cohort.empty())continue;
+        std::vector<std::wstring> paths;
+        for(auto const& t:l.tabs)paths.push_back(t.location);
+        if(!SamePathMultiset(paths,live))continue;
+        if(GroupClaimed(l.id,record)||(!cohort.empty()&&l.cohort!=cohort))return false;
+        cohort=l.cohort;
+    }
+    if(cohort.empty())return false;
+    size_t matching=0;
+    for(auto const& w:snap.windows) {
+        std::vector<std::wstring> other;
+        for(auto const& t:w.tabs)other.push_back(t.path);
+        if(SamePathMultiset(live,other))++matching;
+    }
+    return matching==1;
+}
+
+// Selection-only verification; never navigate, add, remove or reorder a
+// native item during this probe. If the user changes selection or the
+// window changes, stop rather than override the user's new selection.
+void FinishAutoProbe(HeaderRecord& record,c::TabView const& tab,bool restoreOriginal) noexcept {
+    if(!record.autoProbeActive)return;
+    try {
+        auto original=record.autoProbeOriginal.get();
+        auto expected=record.autoProbeExpected.get();
+        record.autoProbeActive=false;
+        if(restoreOriginal&&original&&expected&&tab.SelectedItem()==expected&&ItemPresent(tab,original))
+            tab.SelectedItem(original);
+    }catch(...) {record.autoProbeActive=false;}
+    ETG_LOG(L"ETG persist: same-title verification ended (selected=%u return-to-original=%d)",
+        unsigned(record.autoProbeVisited.size()),int(restoreOriginal));
+    record.autoProbeOriginal=winrt::weak_ref<Inspectable>{};
+    record.autoProbeExpected=winrt::weak_ref<Inspectable>{};
+    record.autoProbeItems.clear();record.autoProbeVisited.clear();record.autoProbeShell.clear();
+    record.autoProbeRoot=nullptr;
+    record.autoProbeSelectionTick=0;record.autoProbeDeadline=0;
+    ClearNativeCloseEvidence(record);
+}
+
+bool AutoProbeStillValid(HeaderRecord& record,c::TabView const& tab,
+        std::vector<NativeVisual> const& visuals,ShellLocationSnapshot const& snap) {
+    if(!record.autoProbeActive)return true;
+    auto expected=record.autoProbeExpected.get();
+    if(!expected||tab.SelectedItem()!=expected) {
+        FinishAutoProbe(record,tab,false);return false;
+    }
+    bool same=visuals.size()==record.autoProbeItems.size();
+    if(same)for(size_t i=0;i<visuals.size();++i)
+        if(visuals[i].item!=record.autoProbeItems[i].get()){same=false;break;}
+    if(!same||GetTickCount64()>record.autoProbeDeadline||
+        !LiveRestoreRoot(record.autoProbeRoot)) {
+        FinishAutoProbe(record,tab,true);return false;
+    }
+    auto shell=std::find_if(snap.windows.begin(),snap.windows.end(),[&](auto const& w){return w.root==record.autoProbeRoot;});
+    if(shell==snap.windows.end()||!shell->complete)return false; // await a settled Shell poll
+    same=shell->tabs.size()==record.autoProbeShell.size();
+    if(same)for(auto const& t:record.autoProbeShell)
+        if(std::none_of(shell->tabs.begin(),shell->tabs.end(),[&](auto const& l){
+            return l.hwnd==t.first&&SameLocation(l.path,t.second);
+        })){same=false;break;}
+    if(!same){FinishAutoProbe(record,tab,true);return false;}
+    // Never confirm a probe against a Shell snapshot captured before it selected.
+    return snap.tick>record.autoProbeSelectionTick;
+}
+
+bool StepAutoProbe(std::shared_ptr<HeaderRecord> const& record,c::TabView const& tab,
+        std::vector<NativeVisual> const& visuals,ShellLocationSnapshot const& snap,
+        ShellWindowLocations const& window,size_t row,std::vector<SavedLayout> const& saved) {
+    if(row>=visuals.size()||!visuals[row].item||!visuals[row].container||
+        visuals[row].container.Visibility()!=x::Visibility::Visible||
+        !LiveRestoreRoot(window.root)||!HasUniqueAutoProbeContext(record,snap,window,saved))return false;
+    if(!record->autoProbeActive) {
+        if(record->autoProbeAttempted)return false;
+        LASTINPUTINFO input{sizeof(LASTINPUTINFO)};
+        // Let the initiating Explorer launch/interaction settle.
+        if(GetLastInputInfo(&input)&&DWORD(GetTickCount()-input.dwTime)<750)return false;
+        record->autoProbeAttempted=true;record->autoProbeActive=true;
+        record->autoProbeRoot=window.root;record->autoProbeDeadline=GetTickCount64()+20000;
+        auto original=tab.SelectedItem();
+        record->autoProbeOriginal=original?winrt::make_weak(original):winrt::weak_ref<Inspectable>{};
+        record->autoProbeExpected=record->autoProbeOriginal;
+        for(auto const& v:visuals)record->autoProbeItems.push_back(winrt::make_weak(v.item));
+        for(auto const& t:window.tabs)record->autoProbeShell.push_back({t.hwnd,t.path});
+    }
+    auto item=visuals[row].item;
+    if(record->autoProbeRoot!=window.root||record->autoProbeVisited.size()>=8||
+        item==tab.SelectedItem()||std::any_of(record->autoProbeVisited.begin(),record->autoProbeVisited.end(),
+            [&](auto const& visited){return visited.get()==item;}))return false;
+    record->autoProbeVisited.push_back(winrt::make_weak(item));
+    record->autoProbeExpected=winrt::make_weak(item);
+    record->autoProbeSelectionTick=snap.tick;
+    record->persistActiveStable=0;record->persistActiveTick=0;
+    record->persistPathStable=0;record->persistPathTick=0;
+    tab.SelectedItem(item);
+    if(tab.SelectedItem()!=item){FinishAutoProbe(*record,tab,false);return false;}
+    ETG_LOG(L"ETG persist: verifying same-title tab identity %u",unsigned(record->autoProbeVisited.size()));
+    return true;
+}
+
+// 0 = ungrouped, 1 = expanded, 2 = collapsed. Preserve the initial active
+// tab if visible; otherwise leave a visible ungrouped/expanded tab selected.
+// Only when no visible alternative exists may the selected group expand.
+size_t PlanRestoredSelection(std::vector<unsigned> const& state,size_t preferred) {
+    if(preferred<state.size()&&state[preferred]<2)return preferred;
+    for(auto priority:{0u,1u})
+        for(size_t i=0;i<state.size();++i)if(state[i]==priority)return i;
+    return preferred<state.size()?preferred:state.size();
+}
+
 // Prepare all membership and claims before modifying the native model. For
 // a manual restore the plan contains only ungrouped matches. For automatic
 // restore every record shares a verified complete-window context.
@@ -3872,7 +4056,30 @@ bool ApplyRestoredGroups(std::shared_ptr<HeaderRecord> const& record,c::TabView 
         claimed.push_back(e.saved.id);
     }
     const auto newGroupId=added.front().id;
-    if(automatic)record->persistWindowId=entries.front().saved.cohort;
+    if(automatic) {
+        record->persistWindowId=entries.front().saved.cohort;
+        // History can leave the last restored member selected. Select a
+        // visible alternative before restoring the saved collapse flags.
+        try {
+            auto preferred=record->autoProbeActive?record->autoProbeOriginal.get():tab.SelectedItem();
+            if(!preferred)preferred=tab.SelectedItem();
+            size_t slot=kNoSlot;
+            std::vector<unsigned> states;
+            for(size_t i=0;i<visuals.size();++i) {
+                auto const& v=visuals[i];
+                if(v.item==preferred)slot=i;
+                unsigned kind=0;
+                for(auto const& g:added)if(HasMember(g,v.item)){kind=g.collapsed?2u:1u;break;}
+                // Unavailable containers cannot be chosen as visible alternatives.
+                if(!v.container||v.container.Visibility()!=x::Visibility::Visible)kind=2;
+                states.push_back(kind);
+            }
+            auto target=PlanRestoredSelection(states,slot);
+            if(target<visuals.size()&&tab.SelectedItem()!=visuals[target].item)
+                tab.SelectedItem(visuals[target].item);
+        }catch(...) {ETG_LOG(L"ETG persist: restored selection unavailable; keep native selection");}
+        FinishAutoProbe(*record,tab,false);
+    }
     record->nextGroupId=next;record->autoRestoreSuppressed=true;
     for(auto& group:added)record->groups.push_back(std::move(group));
     for(auto const& e:entries) {
@@ -4456,6 +4663,10 @@ void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
         if(!GroupsActive())return;
         auto tab=record->tab.get();auto header=record->header.get();
         if(!tab||!header||!tab.XamlRoot()||tab.TabStripHeader()!=header.as<Inspectable>())return;
+        if(record->autoProbeActive && (record->closeJob||!record->manualId.empty()||
+            !record->groups.empty()||record->autoRestoreSuppressed||record->nativeOrderProbe||
+            record->nativeOrderProbeReady||record->dragGroup))
+            FinishAutoProbe(*record,tab,false);
         if(record->closeJob) {
             if(!record->visualPending||GetTickCount64()>record->closeJob->deadline)CloseGroupTick(record,tab);
             return;
@@ -4483,15 +4694,28 @@ void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
             record->persistStatus=L"Saved groups retained; locations could not be verified";record->restoreNotice=true;
             FinishManualRestore(record,false,true);return;
         }
+        if(record->autoProbeActive&&GetTickCount64()>record->autoProbeDeadline)
+            FinishAutoProbe(*record,tab,true);
         if(!snap||!snap->tick||GetTickCount64()-snap->tick>3000)return;
         if(record->restoreJob&&!record->restoreJob->result.load())return;
+        const bool automatic=record->manualId.empty();
+        if(automatic)saved=CompleteAutoContexts(saved);
+        if(record->autoProbeActive&&!AutoProbeStillValid(*record,tab,visuals,*snap))return;
         std::vector<std::wstring> paths;ShellWindowLocations const* window=nullptr;
-        if(!ResolveWindowLocations(*record,tab,visuals,*snap,paths,window)) {
+        size_t ambiguousRow=kNoSlot;
+        if(!ResolveWindowLocations(*record,tab,visuals,*snap,paths,window,&ambiguousRow)) {
             record->persistPathStable=0;record->persistPathTick=0;
+            if(automatic&&window&&ambiguousRow!=kNoSlot) {
+                if(StepAutoProbe(record,tab,visuals,*snap,*window,ambiguousRow,saved))return;
+                if(record->autoProbeActive)FinishAutoProbe(*record,tab,true);
+            }
             if(record->persistStatus!=L"Waiting for reliable tab locations") {
                 record->persistStatus=L"Waiting for reliable tab locations";
                 ETG_LOG(L"ETG persist: location match deferred (native tabs=%u shell windows=%u)",
                     unsigned(visuals.size()),unsigned(snap->windows.size()));
+                if(automatic&&window&&ambiguousRow!=kNoSlot)
+                    ETG_LOG(L"ETG persist: duplicate-title context verified=%d",
+                        int(HasUniqueAutoProbeContext(record,*snap,*window,saved)));
             }
             return;
         }
@@ -4561,9 +4785,13 @@ void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
             if(matchingWindows==1&&ApplyRestoredGroups(record,tab,visuals,matches,true))return;
             ambiguous=true;
         }
+        FinishAutoProbe(*record,tab,true);
         record->persistStatus=ambiguous?L"Several saved groups match; choose manually":
             (saved.empty()?L"Groups will be saved automatically":L"Saved groups available");
-    }catch(...){ETG_LOG(L"ETG persist: UI snapshot failed 0x%08X",unsigned(winrt::to_hresult()));}
+    }catch(...){
+        try{if(auto tab=record->tab.get())FinishAutoProbe(*record,tab,true);}catch(...){}
+        ETG_LOG(L"ETG persist: UI snapshot failed 0x%08X",unsigned(winrt::to_hresult()));
+    }
 }
 
 // Called only by the dedicated persistence STA worker. Jobs and disk I/O never
@@ -5423,6 +5651,7 @@ void RemoveHeaders() noexcept {
                         try { tab.TabDragCompleted(record->nativeDragComplete); } catch (...) {}
                     if (tab && record->nativeDragOutsideRegistered)
                         try { tab.TabDroppedOutside(record->nativeDragOutside); } catch (...) {}
+                    if(tab)FinishAutoProbe(*record,tab,true);
                     RemoveCommandBarButton(*record);
                     ResetGroupDrag(*record);
                     RemoveInlineHost(*record);
@@ -5695,7 +5924,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 6 v0.7.5: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 6 v0.7.6: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -5754,6 +5983,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 6 v0.7.5: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 6 v0.7.6: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
