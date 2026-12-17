@@ -2,7 +2,7 @@
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
 // @description     Stage 6: persistent native Explorer tab groups
-// @version         0.7.6
+// @version         0.7.7
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -592,6 +592,7 @@ struct HeaderRecord {
     winrt::weak_ref<Inspectable> persistActiveItem;
     unsigned persistActiveStable=0,persistPathStable=0;
     ULONGLONG persistActiveTick=0,persistPathTick=0,manualDeadline=0;
+    ULONGLONG autoPathsSince=0;
     std::vector<PersistBinding> persistBindings;
     std::vector<PersistLocation> persistLocations;
     bool persistDirty=false;
@@ -3893,29 +3894,91 @@ std::vector<SavedLayout> CompleteAutoContexts(std::vector<SavedLayout> const& la
     return result;
 }
 
+
+// An automatic match may attach ONLY a complete group's exact saved
+// member locations. Nonmembers are context, not prerequisites. An
+// extra occurrence of a member path is ambiguous without an exact
+// full-window match, so do not guess which occurrence belongs to it.
+RestorePlan PlanAutoMembers(SavedLayout const& saved,std::vector<std::wstring> const& live) {
+    RestorePlan plan;
+    if(!ValidLayout(saved)||saved.groups.size()!=1||!SavedMemberCount(saved)||
+        SavedMemberCount(saved)!=ResolvedMemberCount(saved)||live.empty()||live.size()>kMaxSavedTabs)return plan;
+    plan.mapping.assign(saved.tabs.size(),kNoSlot);
+    std::vector<bool> used(live.size(),false);
+    for(size_t i=0;i<saved.tabs.size();++i) {
+        auto const& slot=saved.tabs[i];
+        if(!slot.group)continue;
+        size_t expected=0,actual=0;
+        for(auto const& other:saved.tabs)if(other.group&&SameLocation(slot.location,other.location))++expected;
+        for(auto const& path:live)if(SameLocation(slot.location,path))++actual;
+        // Multiple copies of the exact same path require the strict
+        // full-window plan. Different paths with identical names are OK.
+        if(expected!=1||actual!=1)return {};
+        for(size_t j=0;j<live.size();++j)if(!used[j]&&SameLocation(slot.location,live[j])) {
+            plan.mapping[i]=j;used[j]=true;break;
+        }
+        if(plan.mapping[i]==kNoSlot)return {};
+    }
+    plan.valid=true;return plan;
+}
+
+// For the fallback, keep each group's members in saved order and place
+// the group at its leftmost restored member. Never reorder ordinary tabs
+// relative to each other or rely on Shell enumeration order.
+std::vector<size_t> PlanMemberOrder(size_t count,std::vector<std::vector<size_t>> const& groups) {
+    std::vector<size_t> owner(count,kNoSlot),anchors(groups.size(),count),order;
+    for(size_t g=0;g<groups.size();++g) {
+        if(groups[g].empty())return {};
+        for(auto i:groups[g]) {
+            if(i>=count||owner[i]!=kNoSlot)return {};
+            owner[i]=g;anchors[g]=(std::min)(anchors[g],i);
+        }
+    }
+    for(size_t i=0;i<count;++i) {
+        auto g=owner[i];
+        if(g==kNoSlot)order.push_back(i);
+        else if(anchors[g]==i)order.insert(order.end(),groups[g].begin(),groups[g].end());
+    }
+    return order;
+}
+
+bool ContainsGroupPaths(SavedLayout const& saved,std::vector<std::wstring> const& live) {
+    if(!SavedMemberCount(saved)||SavedMemberCount(saved)!=ResolvedMemberCount(saved))return false;
+    std::vector<bool> used(live.size(),false);
+    for(auto const& slot:saved.tabs)if(slot.group) {
+        size_t j=0;
+        for(;j<live.size();++j)if(!used[j]&&SameLocation(slot.location,live[j]))break;
+        if(j==live.size())return false;
+        used[j]=true;
+    }
+    return true;
+}
+
 bool HasUniqueAutoProbeContext(std::shared_ptr<HeaderRecord> const& record,
         ShellLocationSnapshot const& snap,ShellWindowLocations const& window,
         std::vector<SavedLayout> const& saved) {
     if(!window.complete)return false;
     std::vector<std::wstring> live;
     for(auto const& t:window.tabs)live.push_back(t.path);
-    std::wstring cohort;
+    bool found=false;
+    std::vector<bool> assigned(live.size(),false);
     for(auto const& l:saved) {
-        if(l.groups.size()!=1||!SavedMemberCount(l)||l.cohort.empty())continue;
-        std::vector<std::wstring> paths;
-        for(auto const& t:l.tabs)paths.push_back(t.location);
-        if(!SamePathMultiset(paths,live))continue;
-        if(GroupClaimed(l.id,record)||(!cohort.empty()&&l.cohort!=cohort))return false;
-        cohort=l.cohort;
+        auto plan=PlanAutoMembers(l,live);
+        if(!plan.valid)continue;
+        if(GroupClaimed(l.id,record))return false;
+        for(size_t i=0;i<l.tabs.size();++i)if(l.tabs[i].group) {
+            auto index=plan.mapping[i];
+            if(index>=live.size()||assigned[index])return false;
+            assigned[index]=true;
+        }
+        for(auto const& w:snap.windows)if(w.root!=window.root) {
+            std::vector<std::wstring> other;
+            for(auto const& t:w.tabs)other.push_back(t.path);
+            if(ContainsGroupPaths(l,other))return false;
+        }
+        found=true;
     }
-    if(cohort.empty())return false;
-    size_t matching=0;
-    for(auto const& w:snap.windows) {
-        std::vector<std::wstring> other;
-        for(auto const& t:w.tabs)other.push_back(t.path);
-        if(SamePathMultiset(live,other))++matching;
-    }
-    return matching==1;
+    return found;
 }
 
 // Selection-only verification; never navigate, add, remove or reorder a
@@ -4011,8 +4074,8 @@ size_t PlanRestoredSelection(std::vector<unsigned> const& state,size_t preferred
 }
 
 // Prepare all membership and claims before modifying the native model. For
-// a manual restore the plan contains only ungrouped matches. For automatic
-// restore every record shares a verified complete-window context.
+// a manual restore the plan contains only ungrouped matches. Automatic
+// restore also accepts independently verified, non-overlapping members.
 bool ApplyRestoredGroups(std::shared_ptr<HeaderRecord> const& record,c::TabView const& tab,
                          std::vector<NativeVisual> const& visuals,
                          std::vector<GroupRestoreEntry> const& entries,bool automatic) {
@@ -4020,6 +4083,7 @@ bool ApplyRestoredGroups(std::shared_ptr<HeaderRecord> const& record,c::TabView 
     std::vector<Group> added;
     std::vector<bool> assigned(visuals.size(),false);
     std::vector<size_t> ordered;
+    std::vector<std::vector<size_t>> memberOrders;
     uint64_t next=record->nextGroupId;
     for(auto const& e:entries) {
         if(e.saved.groups.size()!=1||!e.plan.valid||e.plan.mapping.size()!=e.saved.tabs.size()||
@@ -4027,6 +4091,7 @@ bool ApplyRestoredGroups(std::shared_ptr<HeaderRecord> const& record,c::TabView 
         auto const& meta=e.saved.groups.front();
         Group group{next++,meta.name,meta.color,{},meta.collapsed};
         group.savedId=e.saved.id;group.saveDirty=false;group.savePartial=e.partial;
+        std::vector<size_t> memberOrder;
         for(size_t i=0;i<e.saved.tabs.size();++i) {
             if(!e.saved.tabs[i].group)continue;
             auto index=e.plan.mapping[i];
@@ -4034,17 +4099,22 @@ bool ApplyRestoredGroups(std::shared_ptr<HeaderRecord> const& record,c::TabView 
             if(index>=visuals.size()||visuals[index].groupId||assigned[index]||!visuals[index].item)return false;
             assigned[index]=true;
             group.members.push_back(winrt::make_weak(visuals[index].item));
-            ordered.push_back(index);
+            ordered.push_back(index);memberOrder.push_back(index);
         }
         if(group.members.empty())return false;
+        memberOrders.push_back(std::move(memberOrder));
         added.push_back(std::move(group));
     }
     if(automatic) {
-        ordered=entries.front().plan.mapping;
-        if(ordered.size()!=visuals.size())return false;
+        // Preserve exact historical order only when all records agree
+        // on a complete bijection. Otherwise group the verified members.
+        auto exact=entries.front().plan.mapping;
+        bool full=exact.size()==visuals.size();
         std::vector<bool> used(visuals.size(),false);
-        for(auto i:ordered){if(i>=visuals.size()||used[i])return false;used[i]=true;}
-        for(auto const& e:entries)if(e.plan.mapping!=ordered)return false;
+        if(full)for(auto i:exact){if(i>=visuals.size()||used[i]){full=false;break;}used[i]=true;}
+        if(full)for(auto const& e:entries)if(e.plan.mapping!=exact){full=false;break;}
+        ordered=full?std::move(exact):PlanMemberOrder(visuals.size(),memberOrders);
+        if(ordered.size()!=visuals.size())return false;
     }
     // Claim each independent group before creating any live membership.
     std::vector<std::wstring> claimed;
@@ -4704,7 +4774,7 @@ void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
         std::vector<std::wstring> paths;ShellWindowLocations const* window=nullptr;
         size_t ambiguousRow=kNoSlot;
         if(!ResolveWindowLocations(*record,tab,visuals,*snap,paths,window,&ambiguousRow)) {
-            record->persistPathStable=0;record->persistPathTick=0;
+            record->persistPathStable=0;record->persistPathTick=0;record->autoPathsSince=0;
             if(automatic&&window&&ambiguousRow!=kNoSlot) {
                 if(StepAutoProbe(record,tab,visuals,*snap,*window,ambiguousRow,saved))return;
                 if(record->autoProbeActive)FinishAutoProbe(*record,tab,true);
@@ -4723,7 +4793,9 @@ void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
             record->persistPaths=paths;record->persistPathStable=0;record->persistPathTick=0;
         }
         if(record->persistPathTick!=snap->tick){record->persistPathTick=snap->tick;++record->persistPathStable;}
+        if(!record->autoPathsSince||record->persistPathStable==1)record->autoPathsSince=GetTickCount64();
         if(record->persistPathStable<2)return;
+        if(automatic&&GetTickCount64()-record->autoPathsSince<3000)return;
         if(!record->manualId.empty()) {
             auto found=std::find_if(saved.begin(),saved.end(),[&](auto const& l){return l.id==record->manualId;});
             if(found==saved.end()||window->root!=record->manualRoot||GroupIsLive(*record,record->manualId)||
@@ -4759,32 +4831,47 @@ void PersistenceTick(std::shared_ptr<HeaderRecord> const& record) noexcept {
             {std::lock_guard<std::mutex> lock(g_persistLock);g_restoreJobs.push_back(job);}
             return;
         }
-        // Auto restore only a unique complete-window/cohort match. The
-        // independent records must agree on the full order and never overlap.
+        // The history mod restores native tabs, not group metadata.
+        // Reattach complete groups by their verified full folder paths,
+        // regardless of unrelated tabs or independent context snapshots.
         std::vector<GroupRestoreEntry> matches;
-        std::wstring cohort;bool ambiguous=false;
+        bool ambiguous=false;
+        std::vector<bool> assigned(paths.size(),false);
+        unsigned memberFallback=0;
         for(auto const& l:saved) {
-            if(!SavedMemberCount(l))continue;
+            if(!SavedMemberCount(l)||l.groups.size()!=1)continue;
             auto plan=PlanRestore(l,paths,false);
+            if(!plan.valid) {
+                plan=PlanAutoMembers(l,paths);
+                if(plan.valid)++memberFallback;
+            }
             if(!plan.valid)continue;
-            if(cohort.empty())cohort=l.cohort;
-            if(cohort!=l.cohort||GroupClaimed(l.id,record)){ambiguous=true;break;}
+            if(GroupClaimed(l.id,record)){ambiguous=true;break;}
+            for(size_t i=0;i<l.tabs.size();++i)if(l.tabs[i].group) {
+                auto index=plan.mapping[i];
+                if(index>=paths.size()||assigned[index]){ambiguous=true;break;}
+                assigned[index]=true;
+            }
+            if(ambiguous)break;
+            for(auto const& w:snap->windows)if(w.root!=window->root) {
+                std::vector<std::wstring> other;
+                for(auto const& t:w.tabs)other.push_back(t.path);
+                if(ContainsGroupPaths(l,other)){ambiguous=true;break;}
+            }
+            if(ambiguous)break;
             matches.push_back({l,std::move(plan),false});
         }
         if(!matches.empty()&&!ambiguous) {
-            size_t matchingWindows=0;
-            for(auto const& w:snap->windows) {
-                if(w.tabs.size()!=paths.size())continue;
-                std::vector<bool> used(w.tabs.size(),false);bool same=true;
-                for(auto const& path:paths) {
-                    size_t i=0;for(;i<w.tabs.size();++i)if(!used[i]&&SameLocation(path,w.tabs[i].path))break;
-                    if(i==w.tabs.size()){same=false;break;}used[i]=true;
-                }
-                if(same)++matchingWindows;
-            }
-            if(matchingWindows==1&&ApplyRestoredGroups(record,tab,visuals,matches,true))return;
+            ETG_LOG(L"ETG persist: verified automatic groups=%u member-only=%u native=%u",
+                unsigned(matches.size()),memberFallback,unsigned(paths.size()));
+            if(ApplyRestoredGroups(record,tab,visuals,matches,true))return;
             ambiguous=true;
         }
+        auto status=ambiguous?L"Several saved groups match; choose manually":
+            (saved.empty()?L"Groups will be saved automatically":L"Saved groups available");
+        if(record->persistStatus!=status)
+            ETG_LOG(L"ETG persist: auto grouping not applied (saved=%u matched=%u native=%u ambiguous=%d)",
+                unsigned(saved.size()),unsigned(matches.size()),unsigned(paths.size()),int(ambiguous));
         FinishAutoProbe(*record,tab,true);
         record->persistStatus=ambiguous?L"Several saved groups match; choose manually":
             (saved.empty()?L"Groups will be saved automatically":L"Saved groups available");
@@ -4881,7 +4968,8 @@ void AppendPersistenceMenu(std::shared_ptr<HeaderRecord> const& record,
             displayStatus=L"Groups saved";
             if(resolved<members)displayStatus+=L" ("+std::to_wstring(resolved)+L"/"+std::to_wstring(members)+L" folders ready)";
         } else displayStatus=L"Saving groups...";
-    } else if(record->groups.empty()&&record->manualId.empty()&&!record->closeJob&&!record->restoreNotice&&!saved.empty())
+    } else if(record->groups.empty()&&record->manualId.empty()&&!record->closeJob&&!record->restoreNotice&&!saved.empty()&&
+        displayStatus==L"Groups will be saved automatically")
         displayStatus=L"Saved groups available";
     c::MenuFlyoutItem status;status.Text(winrt::hstring(displayStatus));status.IsEnabled(false);items.Append(status);
     if(saved.empty())return;
@@ -5924,7 +6012,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 6 v0.7.6: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG Stage 6 v0.7.7: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -5983,6 +6071,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 6 v0.7.6: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG Stage 6 v0.7.7: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
