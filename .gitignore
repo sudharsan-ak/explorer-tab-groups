@@ -1,0 +1,13 @@
+# Local build output
+*.obj
+*.dll
+*.pdb
+*.exe
+build/
+.vs/
+
+# Local saved group data, backups and logs
+layouts-v1.dat
+layouts-v1.dat.*.tmp
+layouts-v1.dat.*.bak
+*.log
