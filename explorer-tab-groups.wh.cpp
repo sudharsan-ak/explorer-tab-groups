@@ -14,36 +14,17 @@
 /*
 # Explorer Tab Groups
 
-Organize native Windows 11 File Explorer tabs into named, colored groups.
+Create named, colored groups for Windows 11 File Explorer tabs.
 
-- Create groups from the Groups command or a tab's context menu.
-- Expand or collapse groups without closing their tabs.
-- Drag tabs between groups or drag a group by its grip to move it.
-- Rename groups, change colors, or ungroup while keeping tabs open.
-- Close a group and restore it later from Groups > Saved groups.
-- Restore individual saved groups or all saved groups.
-- Automatically reapply saved group membership and collapse state to matching
-  open tabs, using verified full folder paths rather than tab titles.
+- Collapse, expand, reorder and move tabs between groups.
+- Close and restore saved groups from the Groups menu.
+- Automatically regroup matching open tabs using full folder paths.
 
-The Groups command is added to the native Explorer command bar, with a
-tab-strip fallback. The strip adapts to available width and supports horizontal
-navigation without obscuring the add-tab button or window controls.
+Works alongside [Explorer Persistent Tab History](https://github.com/sudharsan-ak/explorer-tab-history) for session restoration. Groups are saved locally.
 
-## Persistence and compatibility
+Requires 64-bit Windows 11 with native Explorer tabs. Other XAML diagnostics mods may conflict; restart Explorer if needed.
 
-Groups are stored locally in %LOCALAPPDATA%\ExplorerTabGroups. This mod
-does not automatically reopen missing tabs on startup: it can work alongside
-[Explorer Persistent Tab History](https://github.com/sudharsan-ak/explorer-tab-history),
-which restores the previous Explorer session. Group membership is applied
-once the matching tabs have been verified. Identically named folders may
-require brief tab selection during verification. Ambiguous matches are
-deferred rather than guessed.
-
-The mod targets 64-bit Windows 11 Explorer with native tabs. Explorer's
-internal UI can change across Windows builds. Other mods using XAML diagnostics
-(such as File Explorer Styler or UWPSpy) may conflict. If necessary, disable
-those mods and restart Explorer. Restart Explorer after disabling or updating
-this mod if the previous UI is still present.
+[GitHub and full documentation](https://github.com/sudharsan-ak/explorer-tab-groups)
 */
 // ==/WindhawkModReadme==
 
