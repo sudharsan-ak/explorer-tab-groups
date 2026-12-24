@@ -1,28 +1,32 @@
 # Explorer Tab Groups
 
-A standalone Windhawk mod in development for grouping tabs in Windows 11 File Explorer.
+A standalone Windhawk mod that adds persistent, named tab groups to native Windows 11 File Explorer.
 
-## Roadmap
+## Features
 
-- [x] Confirm WinUI runtime availability
-- [x] Detect native WinUI tab controls
-- [x] Add a Groups menu within the existing tab strip
-- [ ] Create named, colored groups
-- [ ] Render inline group labels and collapse/expand grouped tabs
-- [ ] Save and reopen groups
-- [ ] Verify compatibility with Explorer Tab History
+- Named, colored tab groups with inline headers and member counts.
+- Expand and collapse groups without closing their tabs.
+- Drag tabs between groups, reorder groups, rename groups, and change colors.
+- Save groups automatically; close and restore individual groups or all saved groups.
+- Reapply group membership and expanded/collapsed states to matching open tabs.
+- Responsive tab widths and horizontal navigation keep the new-tab button accessible.
 
-## Stage 3: Window-local groups (v0.3.0)
+## Installation
 
-Stage 2 passed on the test machine, including multiple windows and cleanup when disabled.
+Requires 64-bit Windows 11 File Explorer with native tabs and [Windhawk](https://windhawk.net/).
 
-1. Disable the previous build and restart Explorer. Keep Explorer Tab History, File Explorer Styler and UWPSpy disabled during testing.
-2. Update the standalone mod with [explorer-tab-groups.wh.cpp](explorer-tab-groups.wh.cpp), compile, and enable logging.
-3. Open three tabs. Use Groups > Create new group; enter a name and choose a color. The current tab becomes a member.
-4. Select another tab and use Groups > the group > Add current tab. Verify the count and listed members.
-5. Test removing the current tab, renaming/changing color, ungrouping, and closing a grouped tab.
-6. Open another Explorer window and confirm its groups are independent. Disable the mod and verify UI cleanup.
+1. Open [explorer-tab-groups.wh.cpp](explorer-tab-groups.wh.cpp) and copy its entire source.
+2. In Windhawk, create a new mod, replace its template source, then compile and enable it.
+3. Open File Explorer. Use **Groups** in the command bar or right-click a tab to create a group.
 
-Groups are in-memory only. No inline labels, tab hiding, group persistence, or changes to Explorer tab ordering are implemented yet. Windows compilation and runtime validation are pending. Restart Explorer before upgrading or retesting.
+## Saved groups and session restoration
 
-[Explorer Tab History](https://github.com/sudharsan-ak/explorer-tab-history) remains unchanged.
+Groups are saved locally in `%LOCALAPPDATA%\ExplorerTabGroups`. Use **Groups > Saved groups** to reopen a saved group.
+
+For automatic restoration of your previous Explorer tabs, use [Explorer Persistent Tab History](https://github.com/sudharsan-ak/explorer-tab-history) alongside this mod. Tab History restores the tabs; Tab Groups restores their group membership, names, colors, and collapsed or expanded states. Full folder paths are verified, including folders with identical display names. Matching may take a few seconds after opening Explorer.
+
+## Compatibility
+
+The mod uses native Explorer UI internals, which may vary across Windows builds. Other XAML diagnostics consumers, such as File Explorer Styler or UWPSpy, may conflict. If necessary, disable them and restart Explorer after enabling or updating the mod.
+
+**Version:** 0.1 (initial release)
