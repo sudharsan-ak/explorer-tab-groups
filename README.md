@@ -30,3 +30,7 @@ For automatic restoration of your previous Explorer tabs, use [Explorer Persiste
 The mod uses native Explorer UI internals, which may vary across Windows builds. Other XAML diagnostics consumers, such as File Explorer Styler or UWPSpy, may conflict. If necessary, disable them and restart Explorer after enabling or updating the mod.
 
 **Version:** 0.1 (initial release)
+
+## Project resources
+
+[Changelog](CHANGELOG.md) · [Testing checklist](docs/testing-checklist.md) · [MIT License](LICENSE)
