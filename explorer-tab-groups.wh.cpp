@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-tab-groups
 // @name            Explorer Tab Groups
-// @description     Stage 6: persistent native Explorer tab groups
-// @version         0.7.7
+// @description     Organize Windows 11 File Explorer tabs into persistent, named groups
+// @version         0.1
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak/explorer-tab-groups
 // @include         explorer.exe
@@ -12,60 +12,38 @@
 
 // ==WindhawkModReadme==
 /*
-# Explorer Tab Groups - Stage 6
+# Explorer Tab Groups
 
-Experimental persistent tab grouping. Disable other XAML diagnostics consumers
-(including UWPSpy and File Explorer Styler) before testing.
-Adds a native Groups command to the Explorer command bar, with the original
-tab-strip button as a fallback. Group chips and scroll arrows stay in the tab strip.
-Create named, colored groups from Groups or the native tab context menu.
-Colored group chips and tab accents reflect window-local membership.
-Click a chip to expand or collapse; tabs are hidden, never closed.
-Right-click a chip for group actions and a selectable list of its native tabs.
-Group headers are placed at the position of their first native member when possible.
-Fallback: Groups dropdown and original header area.
-Adding a tab to a contiguous existing group attempts one native item move, retaining
-its data item identity. The experimental move is limited to the observed Explorer
-source type; unsupported plans retain membership without reordering. No tab close,
-creation, navigation, source replacement, or synthetic drag is requested.
-Drag a group's dedicated grip to either side of another tab or group to move
-its existing native items as a block, with its collapsed state retained.
-Dragging a native tab within the same window adopts the group of the member
-it crosses at the drop position, or leaves a group when crossing an ungrouped tab.
-An unchanged or ambiguous native drop leaves membership unchanged.
-Cross-window drags remain Explorer-owned. Group layouts are saved locally,
-separately from Explorer Tab History, in %LOCALAPPDATA%\ExplorerTabGroups.
-Group labels, membership and native order are saved immediately, even while
-folder identities are being resolved. The saved layout records unresolved
-tabs explicitly; a title alone is never used to reopen a folder.
-Each saved group has its own durable identity. Existing v0.7.0/0.7.1
-window layouts are split into separate saved groups without discarding folders.
-A uniquely matching native window is restored automatically; no tabs are
-opened on startup. If distinct folders share a tab title, automatic restore
-can briefly select ambiguous tabs to verify their actual native folder
-identities, then restore a visible selection before applying saved collapse states. Use Groups > Saved groups to restore one group or all
-inactive saved groups, including into a window that already has groups.
-Only ungrouped matching tabs are reused; existing groups and unrelated tabs
-are left intact. Ungroup keeps tabs open and the saved group available;
-Close group saves the complete group before closing its native member tabs;
-the saved group can be restored from the command bar at any time.
-Closing the last group creates a new ungrouped tab to keep Explorer open.
-If location verification, saving, or a native close fails, remaining tabs
-stay open and the saved group is retained.
-Delete saved group permanently removes an inactive saved group.
-Ambiguous duplicate/window matches are deferred.
-The selected item stays visible, even when its saved group was collapsed.
-Unresolved or unavailable folders are retained in the original saved layout.
-Equal-width tabs reserve space for the inline group headers where the native
-template allows it. Collapsed members do not consume the visible width budget.
-When the native tab strip scrolls, arrow buttons in the Groups header allow
-horizontal navigation; the Groups menu remains available.
-Limit the native tab viewport as well as individual tab widths, reserving the
-native add-tab column and a conservative caption-button gutter. Excess tabs
-scroll instead of pushing the add-tab button into the window controls.
-At least one visible tab is preserved. Stage 6 Windows validation is pending.
-Test with disposable tabs and History disabled.
-After disabling this test build, restart Explorer before retesting/upgrading.
+Organize native Windows 11 File Explorer tabs into named, colored groups.
+
+- Create groups from the Groups command or a tab's context menu.
+- Expand or collapse groups without closing their tabs.
+- Drag tabs between groups or drag a group by its grip to move it.
+- Rename groups, change colors, or ungroup while keeping tabs open.
+- Close a group and restore it later from Groups > Saved groups.
+- Restore individual saved groups or all saved groups.
+- Automatically reapply saved group membership and collapse state to matching
+  open tabs, using verified full folder paths rather than tab titles.
+
+The Groups command is added to the native Explorer command bar, with a
+tab-strip fallback. The strip adapts to available width and supports horizontal
+navigation without obscuring the add-tab button or window controls.
+
+## Persistence and compatibility
+
+Groups are stored locally in %LOCALAPPDATA%\ExplorerTabGroups. This mod
+does not automatically reopen missing tabs on startup: it can work alongside
+[Explorer Persistent Tab History](https://github.com/sudharsan-ak/explorer-tab-history),
+which restores the previous Explorer session. Group membership is applied
+once the matching tabs have been verified. Identically named folders may
+require brief tab selection during verification. Ambiguous matches are
+deferred rather than guessed.
+
+The mod targets 64-bit Windows 11 Explorer with native tabs. Explorer's
+internal UI can change across Windows builds. Other mods using XAML diagnostics
+(such as File Explorer Styler or UWPSpy) may conflict. If necessary, disable
+those mods and restart Explorer. Restart Explorer after disabling or updating
+this mod if the previous UI is still present.
 */
 // ==/WindhawkModReadme==
 
@@ -6012,7 +5990,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FAL
 #pragma clang diagnostic pop
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"ETG Stage 6 v0.7.7: initialized in pid=%lu", GetCurrentProcessId());
+    Wh_Log(L"ETG v0.1: initialized in pid=%lu", GetCurrentProcessId());
     return TRUE;
 }
 
@@ -6071,6 +6049,6 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
         g_stop = nullptr;
     }
-    Wh_Log(L"ETG Stage 6 v0.7.7: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
+    Wh_Log(L"ETG v0.1: stopped; subscribed=%d unadvise=0x%08X installed=%u cleared=%u",
            int(g_advised.load()), unsigned(g_cleanup.load()), g_installed.load(), g_removed.load());
 }
